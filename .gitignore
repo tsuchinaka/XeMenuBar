@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+build/
+XeMenuBar.app/
+.DS_Store
+*.log
