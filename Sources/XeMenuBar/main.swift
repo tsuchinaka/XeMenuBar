@@ -1,8 +1,7 @@
-// XeMenuBar: personal menu-bar monitor & live profile switcher for XePlus on Tiger Lake G4.
-// CPU/RAM from Mach, GPU watts/clock from the non-root debug.xepm.sensors
-// sysctl snapshot, live profile switching via debug.xepm.profile (non-root
-// CTLFLAG_ANYBODY with admin fallback for older kexts), XePlus version/flags
-// from IORegistry, Metal by device enumeration, and Vulkan via MoltenVK.
+// XeMenuBar: compact Liquid Glass menu-bar monitor & live profile switcher for XePlus.
+// CPU/RAM from Mach, GPU watts/clock/thermals from debug.xepm.sensors, live profile
+// switching via debug.xepm.profile (non-root CTLFLAG_ANYBODY with admin fallback),
+// XePlus/XeGuC status from IORegistry & sysctl, Metal & Vulkan probes.
 import Cocoa
 import IOKit
 import Metal
@@ -67,9 +66,6 @@ func readCpuTicks() -> CpuTicks? {
         vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info), bytes)
     }
     var t = CpuTicks()
-    // Stride comes from the kernel's own count. This kernel reports 4
-    // states per CPU (user/system/idle/nice, idle at index 2, verified
-    // against top); the classic 5-state layout puts idle at index 3.
     let per = Int(numCPUs) > 0 ? Int(numInfo) / Int(numCPUs) : 0
     guard per >= 4 else { return nil }
     let idleIndex = per == 4 ? 2 : 3
@@ -101,7 +97,7 @@ func readRam() -> (usedBytes: Double, totalBytes: Double)? {
     return (max(total - freeBytes, 0), total)
 }
 
-// MARK: - XePlus sysctl / IORegistry helpers
+// MARK: - XePlus / XeGuC sysctl & IORegistry helpers
 
 func cfStringValue(_ ref: CFTypeRef?) -> String? {
     guard let ref else { return nil }
@@ -148,23 +144,46 @@ func loadedXePlusVersionViaKmutil() -> String? {
     return nil
 }
 
-func xePlusInfo() -> (version: String, flags: [String: String]) {
+func readSysctlString(_ name: String) -> String? {
+    var size = 0
+    guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 1 else { return nil }
+    var buf = [CChar](repeating: 0, count: size)
+    guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return nil }
+    return String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+struct XeRuntimeInfo {
     var version = "not loaded"
     var flags: [String: String] = [:]
+    var gucState: String?
+    var slpcInfo: String?
+}
+
+func xePlusInfo() -> XeRuntimeInfo {
+    var info = XeRuntimeInfo()
     let keys = ["TGLNoCCSReady", "TGLAutoHostSchedReady", "TGLResetDomainPollReady",
                 "TGLGSYNCDisableReady", "TGLFenceKickReady",
                 "TGLHostRPSReady", "TGLG4B0WorkaroundsReady", "TGLUnifiedMemReady"]
     let service = xePlusService()
     if service != IO_OBJECT_NULL {
         defer { IOObjectRelease(service) }
-        if let v = registryProperty(service, "CFBundleVersion") { version = v }
+        if let v = registryProperty(service, "CFBundleVersion") { info.version = v }
     }
     let root = IORegistryGetRootEntry(kIOMainPortDefault)
     if root != IO_OBJECT_NULL {
         defer { IOObjectRelease(root) }
-        for key in keys { flags[key] = registryProperty(root, key) ?? "?" }
+        for key in keys { info.flags[key] = registryProperty(root, key) ?? "?" }
+        if let guc = registryProperty(root, "XeGuC") { info.gucState = guc }
     }
-    return (version, flags)
+    if info.gucState == nil {
+        let res = IORegistryEntryFromPath(kIOMainPortDefault, "IOService:/IOResources")
+        if res != IO_OBJECT_NULL {
+            defer { IOObjectRelease(res) }
+            info.gucState = registryProperty(res, "XeGuC")
+        }
+    }
+    info.slpcInfo = readSysctlString("debug.g15g70slpc_info")
+    return info
 }
 
 func readSysctlInt32(_ name: String) -> Int32? {
@@ -208,11 +227,11 @@ let kPowerPresets: [PowerPreset] = [
     PowerPreset(stopIndex: 0, kernelId: 2, shortTitle: "Quiet", fullTitle: "Quiet",
                 summary: "15W · 750 MHz cap · EPP 192", tint: .systemTeal),
     PowerPreset(stopIndex: 1, kernelId: 0, shortTitle: "Balanced", fullTitle: "Balanced",
-                summary: "28W · Stock HostRPS · PP0 4 / PP1 28", tint: .systemBlue),
+                summary: "28W · Stock HostRPS · PP0 4/28", tint: .systemBlue),
     PowerPreset(stopIndex: 2, kernelId: 3, shortTitle: "GPU", fullTitle: "GPU Focus",
-                summary: "28W · iGPU Priority · PP0 2 / PP1 31", tint: .systemPurple),
+                summary: "28W · 800+ MHz floor · iGPU Prio", tint: .systemPurple),
     PowerPreset(stopIndex: 3, kernelId: 1, shortTitle: "Perf", fullTitle: "Performance",
-                summary: "28W · Full Boost · EPP 64", tint: .systemOrange),
+                summary: "28W · 650+ MHz floor · EPP 64", tint: .systemOrange),
 ]
 
 func presetForKernelId(_ id: Int32) -> PowerPreset? {
@@ -264,28 +283,78 @@ final class VulkanProbe {
         if let idx = parts.firstIndex(where: { $0.hasSuffix(".app") }) {
             return String(parts[idx]).replacingOccurrences(of: ".app", with: "")
         }
-        return "system"
+        return "sys"
     }
 }
 
-// MARK: - Lightweight adaptive UI components
+// MARK: - Liquid Glass UI components (macOS 26 NSGlassEffectView + fallback)
 
-final class CardView: NSView {
-    override var wantsUpdateLayer: Bool { true }
+final class GlassCardView: NSView {
+    let bodyView = NSView()
+    private var glassView: NSView?
+    private var fallbackBg: NSVisualEffectView?
+    private let radius: CGFloat
 
-    init(cornerRadius: CGFloat = 10) {
+    var tintColor: NSColor? {
+        didSet { applyTint() }
+    }
+
+    init(cornerRadius: CGFloat = 11, clear: Bool = false) {
+        self.radius = cornerRadius
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = cornerRadius
-        layer?.borderWidth = 0.5
+        translatesAutoresizingMaskIntoConstraints = false
+        bodyView.translatesAutoresizingMaskIntoConstraints = false
+
+        if #available(macOS 26.0, *) {
+            let gv = NSGlassEffectView()
+            gv.cornerRadius = cornerRadius
+            gv.style = clear ? .clear : .regular
+            gv.translatesAutoresizingMaskIntoConstraints = false
+            gv.contentView = bodyView
+            addSubview(gv)
+            NSLayoutConstraint.activate([
+                gv.leadingAnchor.constraint(equalTo: leadingAnchor),
+                gv.trailingAnchor.constraint(equalTo: trailingAnchor),
+                gv.topAnchor.constraint(equalTo: topAnchor),
+                gv.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+            glassView = gv
+        } else {
+            wantsLayer = true
+            layer?.cornerRadius = cornerRadius
+            layer?.masksToBounds = true
+            layer?.borderWidth = 0.5
+            layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+            let vev = NSVisualEffectView()
+            vev.material = .hudWindow
+            vev.blendingMode = .withinWindow
+            vev.state = .active
+            vev.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(vev)
+            addSubview(bodyView)
+            NSLayoutConstraint.activate([
+                vev.leadingAnchor.constraint(equalTo: leadingAnchor),
+                vev.trailingAnchor.constraint(equalTo: trailingAnchor),
+                vev.topAnchor.constraint(equalTo: topAnchor),
+                vev.bottomAnchor.constraint(equalTo: bottomAnchor),
+                bodyView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                bodyView.trailingAnchor.constraint(equalTo: trailingAnchor),
+                bodyView.topAnchor.constraint(equalTo: topAnchor),
+                bodyView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+            fallbackBg = vev
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override func updateLayer() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.55).cgColor
-            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+    private func applyTint() {
+        if #available(macOS 26.0, *), let gv = glassView as? NSGlassEffectView {
+            gv.tintColor = tintColor
+        } else if let c = tintColor {
+            layer?.backgroundColor = c.withAlphaComponent(0.14).cgColor
+        } else {
+            layer?.backgroundColor = nil
         }
     }
 }
@@ -299,17 +368,18 @@ final class PillBadgeView: NSView {
         self.tintColor = tint
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 6
+        layer?.cornerRadius = 5.5
+        layer?.borderWidth = 0.5
         label.stringValue = text
-        label.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        label.font = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 2),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 1.5),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1.5),
         ])
     }
 
@@ -317,7 +387,8 @@ final class PillBadgeView: NSView {
 
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = tintColor.withAlphaComponent(0.16).cgColor
+            layer?.backgroundColor = tintColor.withAlphaComponent(0.18).cgColor
+            layer?.borderColor = tintColor.withAlphaComponent(0.32).cgColor
             label.textColor = tintColor
         }
     }
@@ -337,11 +408,11 @@ final class MetricBarView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 2.5
+        layer?.cornerRadius = 2
         layer?.masksToBounds = true
-        fillLayer.cornerRadius = 2.5
+        fillLayer.cornerRadius = 2
         layer?.addSublayer(fillLayer)
-        heightAnchor.constraint(equalToConstant: 5).isActive = true
+        heightAnchor.constraint(equalToConstant: 4).isActive = true
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -357,7 +428,7 @@ final class MetricBarView: NSView {
 
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.10).cgColor
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
             fillLayer.backgroundColor = barColor.cgColor
         }
     }
@@ -370,6 +441,106 @@ final class MetricBarView: NSView {
     }
 }
 
+final class SparklineView: NSView {
+    private var samples: [Double] = []
+    private let maxSamples = 20
+    private var strokeColor: NSColor = .systemBlue
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 46),
+            heightAnchor.constraint(equalToConstant: 14),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func push(_ value: Double, color: NSColor) {
+        strokeColor = color
+        samples.append(min(max(value, 0), 1))
+        if samples.count > maxSamples { samples.removeFirst(samples.count - maxSamples) }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard samples.count >= 2 else { return }
+        let w = bounds.width
+        let h = bounds.height
+        let step = w / CGFloat(maxSamples - 1)
+        let startX = w - CGFloat(samples.count - 1) * step
+
+        let line = NSBezierPath()
+        let fill = NSBezierPath()
+        for (i, v) in samples.enumerated() {
+            let x = startX + CGFloat(i) * step
+            let y = 1.5 + CGFloat(v) * (h - 3.0)
+            let pt = NSPoint(x: x, y: y)
+            if i == 0 {
+                line.move(to: pt)
+                fill.move(to: NSPoint(x: x, y: 0))
+                fill.line(to: pt)
+            } else {
+                line.line(to: pt)
+                fill.line(to: pt)
+            }
+        }
+        fill.line(to: NSPoint(x: w, y: 0))
+        fill.close()
+
+        strokeColor.withAlphaComponent(0.18).setFill()
+        fill.fill()
+        strokeColor.withAlphaComponent(0.9).setStroke()
+        line.lineWidth = 1.25
+        line.lineJoinStyle = .round
+        line.lineCapStyle = .round
+        line.stroke()
+    }
+}
+
+final class PresetPillButton: NSButton {
+    var activeTint: NSColor = .systemBlue
+    var isActive: Bool = false { didSet { needsDisplay = true; updateLayer() } }
+    override var wantsUpdateLayer: Bool { true }
+
+    init(title: String, tag: Int, tint: NSColor, target: AnyObject, action: Selector) {
+        self.activeTint = tint
+        super.init(frame: .zero)
+        self.title = title
+        self.tag = tag
+        self.target = target
+        self.action = action
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        layer?.borderWidth = 0.5
+        font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        alignment = .center
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 23).isActive = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if isActive {
+                layer?.backgroundColor = activeTint.withAlphaComponent(0.24).cgColor
+                layer?.borderColor = activeTint.withAlphaComponent(0.50).cgColor
+                contentTintColor = activeTint
+                font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+            } else {
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
+                layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+                contentTintColor = .secondaryLabelColor
+                font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+            }
+        }
+    }
+}
+
 final class FlagChipView: NSView {
     private let dotLayer = CALayer()
     private let textLabel = NSTextField(labelWithString: "")
@@ -379,18 +550,18 @@ final class FlagChipView: NSView {
     init(title: String) {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 5
-        dotLayer.cornerRadius = 2.5
+        layer?.cornerRadius = 4.5
+        dotLayer.cornerRadius = 2
         layer?.addSublayer(dotLayer)
 
         textLabel.stringValue = title
-        textLabel.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .medium)
+        textLabel.font = NSFont.monospacedSystemFont(ofSize: 9, weight: .medium)
         textLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(textLabel)
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 19),
-            textLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
-            textLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
+            heightAnchor.constraint(equalToConstant: 17),
+            textLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 11),
+            textLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
             textLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
@@ -401,14 +572,14 @@ final class FlagChipView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        dotLayer.frame = CGRect(x: 5, y: (bounds.height - 5) / 2, width: 5, height: 5)
+        dotLayer.frame = CGRect(x: 4.5, y: (bounds.height - 4) / 2, width: 4, height: 4)
         CATransaction.commit()
     }
 
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if ready {
-                layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.13).cgColor
+                layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.15).cgColor
                 dotLayer.backgroundColor = NSColor.systemGreen.cgColor
                 textLabel.textColor = .labelColor
             } else {
@@ -425,30 +596,30 @@ final class FlagChipView: NSView {
     }
 }
 
+// Compact 2-line template icon for the macOS menu bar
 func renderStatusBarImage(cpu: String, gpuMhz: UInt32?) -> NSImage {
-    let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
+    let font = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .semibold)
     let attrs: [NSAttributedString.Key: Any] = [
         .font: font,
         .foregroundColor: NSColor.black,
     ]
     let cpuStr = NSAttributedString(string: cpu, attributes: attrs)
-    let gpuText = gpuMhz.map { "\($0) MHz" } ?? "— MHz"
+    let gpuText = gpuMhz.map { "\($0)M" } ?? "—M"
     let gpuStr = NSAttributedString(string: gpuText, attributes: attrs)
 
     let textWidth = max(cpuStr.size().width, gpuStr.size().width)
-    let leftPad: CGFloat = 4
-    let iconColW: CGFloat = 11
-    let gap: CGFloat = 3.5
-    let rightPad: CGFloat = 4
-    let width = max(66, ceil(leftPad + iconColW + gap + textWidth + rightPad))
+    let leftPad: CGFloat = 3
+    let iconColW: CGFloat = 10
+    let gap: CGFloat = 2.5
+    let rightPad: CGFloat = 3
+    let width = max(50, ceil(leftPad + iconColW + gap + textWidth + rightPad))
     let height: CGFloat = 22
 
     let img = NSImage(size: NSSize(width: width, height: height), flipped: true) { _ in
-        let symCfg = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .semibold)
+        let symCfg = NSImage.SymbolConfiguration(pointSize: 8.0, weight: .semibold)
         func drawIcon(_ name: String, in rect: NSRect) {
             guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
                 .withSymbolConfiguration(symCfg) else { return }
-            // Render solid black pixels so AppKit's template compositor tints cleanly in Light & Dark Mode.
             let tinted = NSImage(size: base.size, flipped: false) { r in
                 base.draw(in: r)
                 NSColor.black.set()
@@ -456,7 +627,7 @@ func renderStatusBarImage(cpu: String, gpuMhz: UInt32?) -> NSImage {
                 return true
             }
             let aspect = base.size.height > 0 ? base.size.width / base.size.height : 1.0
-            let drawH = min(rect.height, 9.5)
+            let drawH = min(rect.height, 9.0)
             let drawW = min(rect.width, drawH * aspect)
             let dest = NSRect(
                 x: rect.midX - drawW / 2.0,
@@ -467,14 +638,12 @@ func renderStatusBarImage(cpu: String, gpuMhz: UInt32?) -> NSImage {
             tinted.draw(in: dest, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
         }
 
-        let topIconRect = NSRect(x: leftPad, y: 1.5, width: iconColW, height: 9.5)
-        let botIconRect = NSRect(x: leftPad, y: 11.0, width: iconColW, height: 9.5)
-        drawIcon("cpu", in: topIconRect)
-        drawIcon("display", in: botIconRect)
+        drawIcon("cpu", in: NSRect(x: leftPad, y: 1.5, width: iconColW, height: 9.0))
+        drawIcon("display", in: NSRect(x: leftPad, y: 11.0, width: iconColW, height: 9.0))
 
         let textX = leftPad + iconColW + gap
-        cpuStr.draw(at: NSPoint(x: textX, y: 0.5))
-        gpuStr.draw(at: NSPoint(x: textX, y: 10.0))
+        cpuStr.draw(at: NSPoint(x: textX, y: 1.0))
+        gpuStr.draw(at: NSPoint(x: textX, y: 10.5))
         return true
     }
     img.isTemplate = true
@@ -488,21 +657,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private enum PrefKeys {
         static let applyOnLaunch = "XeMenuBarApplyProfileOnLaunch"
         static let preferredProfileId = "XeMenuBarPreferredProfileId"
+        static let detailsExpanded = "XeMenuBarDetailsExpanded"
     }
 
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var timer: Timer?
 
-    // Telemetry card views
+    // Header
     private var versionBadge: PillBadgeView!
+    private var gucBadge: PillBadgeView!
+
+    // Telemetry
     private var cpuValueLabel: NSTextField!
     private var cpuSubLabel: NSTextField!
     private var cpuBar: MetricBarView!
+    private var cpuSpark: SparklineView!
 
     private var gpuValueLabel: NSTextField!
     private var gpuSubLabel: NSTextField!
     private var gpuBar: MetricBarView!
+    private var gpuSpark: SparklineView!
 
     private var ramValueLabel: NSTextField!
     private var ramSubLabel: NSTextField!
@@ -512,18 +687,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var tempSubLabel: NSTextField!
     private var tempBar: MetricBarView!
 
-    // Profile slider views
-    private var profileBadge: PillBadgeView!
+    // Profile
+    private var profileCard: GlassCardView!
     private var profileSpecLabel: NSTextField!
-    private var profileSlider: NSSlider!
-    private var presetButtons: [NSButton] = []
+    private var presetButtons: [PresetPillButton] = []
     private var launchToggle: NSButton!
     private var profileStatusLabel: NSTextField!
 
-    // Stack & flags views
+    // Collapsible details
+    private var detailsToggleBtn: NSButton!
+    private var detailsSummaryLabel: NSTextField!
+    private var detailsBodyStack: NSStackView!
     private var metalLabel: NSTextField!
     private var vulkanLabel: NSTextField!
+    private var gucDetailLabel: NSTextField!
     private var flagChips: [String: FlagChipView] = [:]
+
+    // Footer
     private var footerStatusLabel: NSTextField!
 
     private var prevTicks: CpuTicks?
@@ -536,6 +716,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static var cachedXePlusVersion: String?
     private var cachedStaticLoaded = false
     private var applyingProfile = false
+    private var detailsExpanded = false
 
     private static let flagShortNames: [(key: String, short: String)] = [
         ("TGLNoCCSReady", "NoCCS"),
@@ -550,6 +731,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.prohibited)
+        detailsExpanded = UserDefaults.standard.bool(forKey: PrefKeys.detailsExpanded)
+
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.title = ""
@@ -561,6 +744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover = NSPopover()
         popover.contentViewController = makeContent()
         popover.behavior = .transient
+        popover.animates = true
 
         applySavedProfileOnLaunchIfEnabled()
         refresh()
@@ -575,65 +759,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let saved = Int32(defaults.integer(forKey: PrefKeys.preferredProfileId))
         guard presetForKernelId(saved) != nil else { return }
         if readSysctlInt32("debug.xepm.profile") != saved {
-            // Silent attempt only at launch: works passwordless once CTLFLAG_ANYBODY kext boots.
             _ = writeSysctlInt32("debug.xepm.profile", saved)
         }
     }
 
-    private func makeIconBadge(_ symbol: String, tint: NSColor) -> NSView {
-        let box = NSView()
-        box.wantsLayer = true
-        box.layer?.cornerRadius = 7
-        box.layer?.backgroundColor = tint.withAlphaComponent(0.16).cgColor
-        let iv = NSImageView()
-        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
-            iv.image = img
-            iv.contentTintColor = tint
-            iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        }
-        iv.translatesAutoresizingMaskIntoConstraints = false
-        box.addSubview(iv)
-        NSLayoutConstraint.activate([
-            box.widthAnchor.constraint(equalToConstant: 28),
-            box.heightAnchor.constraint(equalToConstant: 28),
-            iv.centerXAnchor.constraint(equalTo: box.centerXAnchor),
-            iv.centerYAnchor.constraint(equalTo: box.centerYAnchor),
-        ])
-        return box
-    }
-
-    private func makeMetricCard(icon: String, tint: NSColor, title: String)
-        -> (card: CardView, value: NSTextField, sub: NSTextField, bar: MetricBarView) {
-        let card = CardView(cornerRadius: 10)
+    private func makeMetricCard(icon: String, tint: NSColor, title: String, withSparkline: Bool)
+        -> (card: GlassCardView, value: NSTextField, sub: NSTextField, bar: MetricBarView, spark: SparklineView?) {
+        let card = GlassCardView(cornerRadius: 11)
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 4
+        stack.spacing = 3
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         let topRow = NSStackView()
         topRow.orientation = .horizontal
-        topRow.spacing = 5
+        topRow.spacing = 4
         topRow.alignment = .centerY
         let iconView = NSImageView()
         if let img = NSImage(systemSymbolName: icon, accessibilityDescription: nil) {
             iconView.image = img
             iconView.contentTintColor = tint
-            iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
         }
         let titleLbl = NSTextField(labelWithString: title)
-        titleLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        titleLbl.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
         titleLbl.textColor = .secondaryLabelColor
         topRow.addArrangedSubview(iconView)
         topRow.addArrangedSubview(titleLbl)
+        topRow.addArrangedSubview(NSView())
+
+        var spark: SparklineView? = nil
+        if withSparkline {
+            let sp = SparklineView(frame: .zero)
+            topRow.addArrangedSubview(sp)
+            spark = sp
+        }
 
         let valueLbl = NSTextField(labelWithString: "—")
-        valueLbl.font = NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
+        valueLbl.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .bold)
         valueLbl.lineBreakMode = .byTruncatingTail
 
         let bar = MetricBarView(frame: .zero)
         let subLbl = NSTextField(labelWithString: "—")
-        subLbl.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        subLbl.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
         subLbl.textColor = .secondaryLabelColor
         subLbl.lineBreakMode = .byTruncatingTail
 
@@ -642,140 +811,150 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stack.addArrangedSubview(bar)
         stack.addArrangedSubview(subLbl)
 
-        card.addSubview(stack)
+        card.bodyView.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
+            stack.leadingAnchor.constraint(equalTo: card.bodyView.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: card.bodyView.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: card.bodyView.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: card.bodyView.bottomAnchor, constant: -6),
+            topRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             bar.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
-        return (card, valueLbl, subLbl, bar)
+        return (card, valueLbl, subLbl, bar, spark)
     }
 
-    private func makeProfileCard() -> CardView {
-        let card = CardView(cornerRadius: 10)
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 6
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        // Header row
-        let head = NSStackView()
-        head.orientation = .horizontal
-        head.alignment = .centerY
-        head.spacing = 6
-        let bolt = NSImageView()
-        if let img = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: nil) {
-            bolt.image = img
-            bolt.contentTintColor = .systemOrange
-            bolt.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
-        }
-        let titleLbl = NSTextField(labelWithString: "Power Profile")
-        titleLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-
-        profileBadge = PillBadgeView(text: "Balanced", tint: .systemBlue)
-        head.addArrangedSubview(bolt)
-        head.addArrangedSubview(titleLbl)
-        head.addArrangedSubview(NSView())
-        head.addArrangedSubview(profileBadge)
-
-        profileSpecLabel = NSTextField(labelWithString: "28W · Stock HostRPS")
-        profileSpecLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-        profileSpecLabel.textColor = .secondaryLabelColor
-
-        // 4-stop stepped NSSlider
-        profileSlider = NSSlider(value: 1, minValue: 0, maxValue: 3, target: self, action: #selector(sliderChanged(_:)))
-        profileSlider.numberOfTickMarks = 4
-        profileSlider.allowsTickMarkValuesOnly = true
-        profileSlider.tickMarkPosition = .below
-        profileSlider.isContinuous = false
-        profileSlider.controlSize = .regular
-
-        // Clickable stop buttons aligned under ticks
-        let ticksRow = NSStackView()
-        ticksRow.orientation = .horizontal
-        ticksRow.distribution = .fillEqually
-        ticksRow.spacing = 4
-        presetButtons.removeAll()
-        for preset in kPowerPresets {
-            let btn = NSButton(title: preset.shortTitle, target: self, action: #selector(presetLabelClicked(_:)))
-            btn.tag = preset.stopIndex
-            btn.isBordered = false
-            btn.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-            btn.alignment = preset.stopIndex == 0 ? .left : (preset.stopIndex == 3 ? .right : .center)
-            presetButtons.append(btn)
-            ticksRow.addArrangedSubview(btn)
-        }
-
-        // Launch persistence & status row
-        let bottomRow = NSStackView()
-        bottomRow.orientation = .horizontal
-        bottomRow.alignment = .centerY
-        bottomRow.spacing = 6
-        launchToggle = NSButton(checkboxWithTitle: "Apply on launch", target: self, action: #selector(launchToggleChanged(_:)))
-        launchToggle.controlSize = .small
-        launchToggle.font = NSFont.systemFont(ofSize: 10.5)
-        launchToggle.state = UserDefaults.standard.bool(forKey: PrefKeys.applyOnLaunch) ? .on : .off
-
-        profileStatusLabel = NSTextField(labelWithString: "")
-        profileStatusLabel.font = NSFont.systemFont(ofSize: 10)
-        profileStatusLabel.textColor = .secondaryLabelColor
-        profileStatusLabel.alignment = .right
-        profileStatusLabel.lineBreakMode = .byTruncatingMiddle
-
-        bottomRow.addArrangedSubview(launchToggle)
-        bottomRow.addArrangedSubview(NSView())
-        bottomRow.addArrangedSubview(profileStatusLabel)
-
-        stack.addArrangedSubview(head)
-        stack.addArrangedSubview(profileSpecLabel)
-        stack.addArrangedSubview(profileSlider)
-        stack.addArrangedSubview(ticksRow)
-        stack.addArrangedSubview(bottomRow)
-
-        card.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 9),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -9),
-            head.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            profileSlider.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            ticksRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            bottomRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
-        ])
-        return card
-    }
-
-    private func makeStackAndFlagsCard() -> CardView {
-        let card = CardView(cornerRadius: 10)
+    private func makeProfileCard() -> GlassCardView {
+        let card = GlassCardView(cornerRadius: 11)
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 5
         stack.translatesAutoresizingMaskIntoConstraints = false
 
+        // Segmented pill row
+        let segRow = NSStackView()
+        segRow.orientation = .horizontal
+        segRow.distribution = .fillEqually
+        segRow.spacing = 4
+        presetButtons.removeAll()
+        for preset in kPowerPresets {
+            let btn = PresetPillButton(
+                title: preset.shortTitle,
+                tag: preset.stopIndex,
+                tint: preset.tint,
+                target: self,
+                action: #selector(presetButtonClicked(_:))
+            )
+            presetButtons.append(btn)
+            segRow.addArrangedSubview(btn)
+        }
+
+        // Compact info + launch toggle row
+        let infoRow = NSStackView()
+        infoRow.orientation = .horizontal
+        infoRow.alignment = .centerY
+        infoRow.spacing = 4
+
+        profileSpecLabel = NSTextField(labelWithString: "28W · Stock HostRPS")
+        profileSpecLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        profileSpecLabel.textColor = .secondaryLabelColor
+        profileSpecLabel.lineBreakMode = .byTruncatingTail
+
+        profileStatusLabel = NSTextField(labelWithString: "")
+        profileStatusLabel.font = NSFont.systemFont(ofSize: 9.5, weight: .medium)
+        profileStatusLabel.textColor = .systemOrange
+        profileStatusLabel.alignment = .right
+
+        launchToggle = NSButton(checkboxWithTitle: "Auto", target: self, action: #selector(launchToggleChanged(_:)))
+        launchToggle.controlSize = .mini
+        launchToggle.font = NSFont.systemFont(ofSize: 9.5)
+        launchToggle.toolTip = "Apply saved power profile on launch"
+        launchToggle.state = UserDefaults.standard.bool(forKey: PrefKeys.applyOnLaunch) ? .on : .off
+
+        infoRow.addArrangedSubview(profileSpecLabel)
+        infoRow.addArrangedSubview(NSView())
+        infoRow.addArrangedSubview(profileStatusLabel)
+        infoRow.addArrangedSubview(launchToggle)
+
+        stack.addArrangedSubview(segRow)
+        stack.addArrangedSubview(infoRow)
+
+        card.bodyView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: card.bodyView.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: card.bodyView.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: card.bodyView.topAnchor, constant: 7),
+            stack.bottomAnchor.constraint(equalTo: card.bodyView.bottomAnchor, constant: -6),
+            segRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            infoRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+        return card
+    }
+
+    private func makeDetailsCard() -> GlassCardView {
+        let card = GlassCardView(cornerRadius: 11)
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 5
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        // Always-visible compact toggle header
+        let headerRow = NSStackView()
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 5
+
+        detailsToggleBtn = NSButton(title: "", target: self, action: #selector(toggleDetails))
+        detailsToggleBtn.isBordered = false
+        detailsToggleBtn.image = NSImage(
+            systemSymbolName: detailsExpanded ? "chevron.down" : "chevron.right",
+            accessibilityDescription: "Toggle Details"
+        )?.withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
+        detailsToggleBtn.contentTintColor = .secondaryLabelColor
+
+        detailsSummaryLabel = NSTextField(labelWithString: "Stack & Flags")
+        detailsSummaryLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        detailsSummaryLabel.textColor = .secondaryLabelColor
+        detailsSummaryLabel.lineBreakMode = .byTruncatingTail
+
+        let clickGesture = NSClickGestureRecognizer(target: self, action: #selector(toggleDetails))
+        headerRow.addGestureRecognizer(clickGesture)
+
+        headerRow.addArrangedSubview(detailsToggleBtn)
+        headerRow.addArrangedSubview(detailsSummaryLabel)
+        headerRow.addArrangedSubview(NSView())
+
+        // Expandable body
+        detailsBodyStack = NSStackView()
+        detailsBodyStack.orientation = .vertical
+        detailsBodyStack.alignment = .leading
+        detailsBodyStack.spacing = 4
+        detailsBodyStack.isHidden = !detailsExpanded
+
         metalLabel = NSTextField(labelWithString: "Metal: —")
-        metalLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        metalLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
         metalLabel.lineBreakMode = .byTruncatingTail
 
         vulkanLabel = NSTextField(labelWithString: "Vulkan: —")
-        vulkanLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        vulkanLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
         vulkanLabel.lineBreakMode = .byTruncatingTail
 
-        // 2x4 grid of readiness flag chips
+        gucDetailLabel = NSTextField(labelWithString: "GuC: —")
+        gucDetailLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        gucDetailLabel.textColor = .secondaryLabelColor
+        gucDetailLabel.lineBreakMode = .byTruncatingTail
+
         let grid = NSStackView()
         grid.orientation = .vertical
-        grid.spacing = 4
+        grid.spacing = 3
         let row1 = NSStackView()
         row1.orientation = .horizontal
-        row1.spacing = 5
+        row1.spacing = 4
         row1.distribution = .fillEqually
         let row2 = NSStackView()
         row2.orientation = .horizontal
-        row2.spacing = 5
+        row2.spacing = 4
         row2.distribution = .fillEqually
 
         flagChips.removeAll()
@@ -788,17 +967,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         grid.addArrangedSubview(row1)
         grid.addArrangedSubview(row2)
 
-        stack.addArrangedSubview(metalLabel)
-        stack.addArrangedSubview(vulkanLabel)
-        stack.addArrangedSubview(grid)
+        detailsBodyStack.addArrangedSubview(metalLabel)
+        detailsBodyStack.addArrangedSubview(vulkanLabel)
+        detailsBodyStack.addArrangedSubview(gucDetailLabel)
+        detailsBodyStack.addArrangedSubview(grid)
 
-        card.addSubview(stack)
+        stack.addArrangedSubview(headerRow)
+        stack.addArrangedSubview(detailsBodyStack)
+
+        card.bodyView.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 11),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -11),
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -9),
-            grid.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            stack.leadingAnchor.constraint(equalTo: card.bodyView.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: card.bodyView.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: card.bodyView.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: card.bodyView.bottomAnchor, constant: -6),
+            headerRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            detailsBodyStack.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            grid.widthAnchor.constraint(equalTo: detailsBodyStack.widthAnchor),
             row1.widthAnchor.constraint(equalTo: grid.widthAnchor),
             row2.widthAnchor.constraint(equalTo: grid.widthAnchor),
         ])
@@ -807,81 +992,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func makeContent() -> NSViewController {
         let vc = NSViewController()
+        let contentW: CGFloat = 284
+        let rootW: CGFloat = 304
+
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
-        root.spacing = 9
-        root.edgeInsets = NSEdgeInsets(top: 13, left: 14, bottom: 11, right: 14)
+        root.spacing = 6
+        root.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 8, right: 10)
+        root.translatesAutoresizingMaskIntoConstraints = false
 
-        // Header
+        // Compact single-line header
         let header = NSStackView()
         header.orientation = .horizontal
         header.alignment = .centerY
-        header.spacing = 9
+        header.spacing = 6
 
-        let badgeIcon = makeIconBadge("gauge.with.dots.needle.67percent", tint: .systemBlue)
-        let titleCol = NSStackView()
-        titleCol.orientation = .vertical
-        titleCol.alignment = .leading
-        titleCol.spacing = 1
-        let title = NSTextField(labelWithString: "XePlus Monitor")
-        title.font = NSFont.boldSystemFont(ofSize: 13.5)
-        let subtitle = NSTextField(labelWithString: "Tiger Lake UHD G4 · 8086:9A78")
-        subtitle.font = NSFont.systemFont(ofSize: 10.5)
-        subtitle.textColor = .secondaryLabelColor
-        titleCol.addArrangedSubview(title)
-        titleCol.addArrangedSubview(subtitle)
+        let iconView = NSImageView()
+        if let img = NSImage(systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: nil) {
+            iconView.image = img
+            iconView.contentTintColor = .systemBlue
+            iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        }
 
-        versionBadge = PillBadgeView(text: "XePlus", tint: .systemGreen)
-        header.addArrangedSubview(badgeIcon)
-        header.addArrangedSubview(titleCol)
+        let title = NSTextField(labelWithString: "XePlus")
+        title.font = NSFont.boldSystemFont(ofSize: 13)
+
+        let gpuTag = NSTextField(labelWithString: "UHD G4")
+        gpuTag.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        gpuTag.textColor = .secondaryLabelColor
+
+        gucBadge = PillBadgeView(text: "Host", tint: .secondaryLabelColor)
+        versionBadge = PillBadgeView(text: "v—", tint: .systemGreen)
+
+        header.addArrangedSubview(iconView)
+        header.addArrangedSubview(title)
+        header.addArrangedSubview(gpuTag)
         header.addArrangedSubview(NSView())
+        header.addArrangedSubview(gucBadge)
         header.addArrangedSubview(versionBadge)
 
-        // 2x2 Telemetry grid
-        let cpuM = makeMetricCard(icon: "cpu", tint: .systemBlue, title: "CPU")
-        cpuValueLabel = cpuM.value; cpuSubLabel = cpuM.sub; cpuBar = cpuM.bar
-        let gpuM = makeMetricCard(icon: "display", tint: .systemPurple, title: "iGPU GT")
-        gpuValueLabel = gpuM.value; gpuSubLabel = gpuM.sub; gpuBar = gpuM.bar
+        // 2x2 Compact Telemetry Grid (with sparklines on CPU & iGPU)
+        let cpuM = makeMetricCard(icon: "cpu", tint: .systemBlue, title: "CPU", withSparkline: true)
+        cpuValueLabel = cpuM.value; cpuSubLabel = cpuM.sub; cpuBar = cpuM.bar; cpuSpark = cpuM.spark
+
+        let gpuM = makeMetricCard(icon: "display", tint: .systemPurple, title: "iGPU", withSparkline: true)
+        gpuValueLabel = gpuM.value; gpuSubLabel = gpuM.sub; gpuBar = gpuM.bar; gpuSpark = gpuM.spark
 
         let gridTop = NSStackView(views: [cpuM.card, gpuM.card])
         gridTop.orientation = .horizontal
-        gridTop.spacing = 8
+        gridTop.spacing = 6
         gridTop.distribution = .fillEqually
 
-        let ramM = makeMetricCard(icon: "memorychip", tint: .systemTeal, title: "Memory")
+        let ramM = makeMetricCard(icon: "memorychip", tint: .systemTeal, title: "RAM", withSparkline: false)
         ramValueLabel = ramM.value; ramSubLabel = ramM.sub; ramBar = ramM.bar
-        let tempM = makeMetricCard(icon: "thermometer.medium", tint: .systemOrange, title: "Thermals")
+
+        let tempM = makeMetricCard(icon: "thermometer.medium", tint: .systemOrange, title: "Temp", withSparkline: false)
         tempValueLabel = tempM.value; tempSubLabel = tempM.sub; tempBar = tempM.bar
 
         let gridMid = NSStackView(views: [ramM.card, tempM.card])
         gridMid.orientation = .horizontal
-        gridMid.spacing = 8
+        gridMid.spacing = 6
         gridMid.distribution = .fillEqually
 
-        let profileCard = makeProfileCard()
-        let stackCard = makeStackAndFlagsCard()
+        profileCard = makeProfileCard()
+        let detailsCard = makeDetailsCard()
 
-        // Footer
+        // Compact footer
         let footer = NSStackView()
         footer.orientation = .horizontal
         footer.alignment = .centerY
-        footer.spacing = 8
-        footerStatusLabel = NSTextField(labelWithString: "2s refresh")
-        footerStatusLabel.font = NSFont.systemFont(ofSize: 10)
+        footer.spacing = 6
+
+        footerStatusLabel = NSTextField(labelWithString: "2s")
+        footerStatusLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
         footerStatusLabel.textColor = .tertiaryLabelColor
 
         let refreshBtn = NSButton(title: "", target: self, action: #selector(manualRefresh))
-        if let img = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Refresh") {
-            refreshBtn.image = img
-        }
+        refreshBtn.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Refresh")?
+            .withSymbolConfiguration(.init(pointSize: 10.5, weight: .medium))
         refreshBtn.bezelStyle = .rounded
-        refreshBtn.controlSize = .small
+        refreshBtn.controlSize = .mini
 
         let quitBtn = NSButton(title: "Quit", target: self, action: #selector(quitApp))
         quitBtn.bezelStyle = .rounded
-        quitBtn.controlSize = .small
-        quitBtn.font = NSFont.systemFont(ofSize: 11)
+        quitBtn.controlSize = .mini
+        quitBtn.font = NSFont.systemFont(ofSize: 10)
 
         footer.addArrangedSubview(footerStatusLabel)
         footer.addArrangedSubview(NSView())
@@ -892,21 +1088,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         root.addArrangedSubview(gridTop)
         root.addArrangedSubview(gridMid)
         root.addArrangedSubview(profileCard)
-        root.addArrangedSubview(stackCard)
+        root.addArrangedSubview(detailsCard)
         root.addArrangedSubview(footer)
 
-        let contentW: CGFloat = 352
         NSLayoutConstraint.activate([
-            root.widthAnchor.constraint(equalToConstant: 380),
+            root.widthAnchor.constraint(equalToConstant: rootW),
             header.widthAnchor.constraint(equalToConstant: contentW),
             gridTop.widthAnchor.constraint(equalToConstant: contentW),
             gridMid.widthAnchor.constraint(equalToConstant: contentW),
             profileCard.widthAnchor.constraint(equalToConstant: contentW),
-            stackCard.widthAnchor.constraint(equalToConstant: contentW),
+            detailsCard.widthAnchor.constraint(equalToConstant: contentW),
             footer.widthAnchor.constraint(equalToConstant: contentW),
         ])
 
-        vc.view = root
+        // Native translucent backdrop + Tahoe NSGlassEffectContainerView batching
+        let backdrop = NSVisualEffectView()
+        backdrop.material = .popover
+        backdrop.blendingMode = .behindWindow
+        backdrop.state = .active
+
+        if #available(macOS 26.0, *) {
+            let container = NSGlassEffectContainerView()
+            container.spacing = 0
+            container.translatesAutoresizingMaskIntoConstraints = false
+            container.contentView = root
+            backdrop.addSubview(container)
+            NSLayoutConstraint.activate([
+                container.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
+                container.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor),
+                container.topAnchor.constraint(equalTo: backdrop.topAnchor),
+                container.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor),
+            ])
+        } else {
+            backdrop.addSubview(root)
+            NSLayoutConstraint.activate([
+                root.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
+                root.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor),
+                root.topAnchor.constraint(equalTo: backdrop.topAnchor),
+                root.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor),
+            ])
+        }
+
+        vc.view = backdrop
         return vc
     }
 
@@ -921,7 +1144,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func manualRefresh() { refresh(forceDetails: true) }
+    @objc private func toggleDetails() {
+        detailsExpanded.toggle()
+        UserDefaults.standard.set(detailsExpanded, forKey: PrefKeys.detailsExpanded)
+        detailsBodyStack.isHidden = !detailsExpanded
+        detailsToggleBtn.image = NSImage(
+            systemSymbolName: detailsExpanded ? "chevron.down" : "chevron.right",
+            accessibilityDescription: "Toggle Details"
+        )?.withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
+    }
+
+    @objc private func manualRefresh() {
+        cachedStaticLoaded = false
+        refresh(forceDetails: true)
+    }
+
     @objc private func quitApp() { NSApp.terminate(nil) }
 
     @objc private func launchToggleChanged(_ sender: NSButton) {
@@ -933,21 +1170,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         syncProfileRow()
     }
 
-    @objc private func presetLabelClicked(_ sender: NSButton) {
+    @objc private func presetButtonClicked(_ sender: NSButton) {
         let idx = min(max(sender.tag, 0), kPowerPresets.count - 1)
-        profileSlider.integerValue = idx
-        selectPreset(kPowerPresets[idx])
-    }
-
-    @objc private func sliderChanged(_ sender: NSSlider) {
-        let idx = min(max(Int(sender.integerValue), 0), kPowerPresets.count - 1)
         selectPreset(kPowerPresets[idx])
     }
 
     private func selectPreset(_ preset: PowerPreset) {
         guard !applyingProfile else { return }
         applyingProfile = true
-        profileStatusLabel.stringValue = "Applying…"
+        profileStatusLabel.stringValue = "…"
 
         let err = writeSysctlInt32("debug.xepm.profile", preset.kernelId)
         if err == 0 {
@@ -959,7 +1190,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if err == EPERM {
-            // Current booted kext does not yet expose CTLFLAG_ANYBODY; fall back cleanly to macOS admin auth.
             popover.behavior = .applicationDefined
             let targetId = preset.kernelId
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -970,9 +1200,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.applyingProfile = false
                     if ok {
                         UserDefaults.standard.set(Int(targetId), forKey: PrefKeys.preferredProfileId)
-                        self.profileStatusLabel.stringValue = "Applied via admin"
+                        self.profileStatusLabel.stringValue = ""
                     } else {
-                        self.profileStatusLabel.stringValue = "Canceled"
+                        self.profileStatusLabel.stringValue = "Denied"
                     }
                     self.refresh(forceDetails: true)
                 }
@@ -994,60 +1224,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Self.cachedXePlusVersion == nil { Self.cachedXePlusVersion = loadedXePlusVersionViaKmutil() }
         let ver = Self.cachedXePlusVersion ?? info.version
         if ver == "not loaded" {
-            versionBadge.set(text: "Not Loaded", tint: .systemOrange)
+            versionBadge.set(text: "Off", tint: .systemOrange)
         } else {
             versionBadge.set(text: "v\(ver)", tint: .systemGreen)
         }
 
-        for item in Self.flagShortNames {
-            flagChips[item.key]?.setReady(info.flags[item.key] == "Yes")
+        // GuC / SLPC badge
+        if let slpc = info.slpcInfo, slpc.contains("RUNNING") {
+            gucBadge.set(text: "GuC·SLPC", tint: .systemCyan)
+        } else if let guc = info.gucState {
+            if guc.contains("Swapped70") {
+                gucBadge.set(text: "GuC 70", tint: .systemCyan)
+            } else if guc.contains("Armed") {
+                gucBadge.set(text: "GuC Armed", tint: .systemIndigo)
+            } else {
+                gucBadge.set(text: "GuC", tint: .systemBlue)
+            }
+        } else {
+            gucBadge.set(text: "HostRPS", tint: .secondaryLabelColor)
         }
+
+        var readyCount = 0
+        for item in Self.flagShortNames {
+            let ok = info.flags[item.key] == "Yes"
+            if ok { readyCount += 1 }
+            flagChips[item.key]?.setReady(ok)
+        }
+
+        let metalOk = metalDevice != nil
         if let device = metalDevice {
             metalLabel.stringValue = "Metal: \(device.name) · \(device.recommendedMaxWorkingSetSize / 1048576) MB"
         } else {
             metalLabel.stringValue = "Metal: no device"
         }
-        if vulkan.available, let api = vulkan.apiVersion() {
+
+        let vkApi = vulkan.available ? vulkan.apiVersion() : nil
+        if let api = vkApi {
             vulkanLabel.stringValue = "Vulkan: \(api) · MoltenVK (\(vulkan.source))"
         } else {
-            vulkanLabel.stringValue = vulkan.available ? "Vulkan: enumerate failed" : "Vulkan: no MoltenVK"
+            vulkanLabel.stringValue = vulkan.available ? "Vulkan: error" : "Vulkan: none"
         }
+
+        if let slpc = info.slpcInfo {
+            gucDetailLabel.stringValue = "SLPC: \(slpc)"
+        } else if let guc = info.gucState {
+            gucDetailLabel.stringValue = "XeGuC: \(guc)"
+        } else {
+            gucDetailLabel.stringValue = "Scheduler: HostRPS"
+        }
+
+        let mTag = metalOk ? "Metal" : "No Metal"
+        let vTag = vkApi != nil ? "VK \(vkApi!)" : "No VK"
+        detailsSummaryLabel.stringValue = "\(mTag) · \(vTag) · \(readyCount)/\(Self.flagShortNames.count) flags"
     }
 
     private func syncProfileRow() {
         guard !applyingProfile else { return }
         guard let prof = readSysctlInt32("debug.xepm.profile") else {
-            profileBadge.set(text: "Unavailable", tint: .secondaryLabelColor)
-            profileSpecLabel.stringValue = "debug.xepm.profile not active"
-            profileSlider.isEnabled = false
+            profileSpecLabel.stringValue = "xepm profile unavailable"
+            for btn in presetButtons { btn.isEnabled = false; btn.isActive = false }
             return
         }
-        profileSlider.isEnabled = true
 
         if let preset = presetForKernelId(prof) {
-            profileSlider.integerValue = preset.stopIndex
-            profileBadge.set(text: preset.fullTitle, tint: preset.tint)
             profileSpecLabel.stringValue = preset.summary
+            profileCard.tintColor = preset.tint.withAlphaComponent(0.10)
             for btn in presetButtons {
-                let active = btn.tag == preset.stopIndex
-                btn.font = NSFont.systemFont(ofSize: 10.5, weight: active ? .bold : .regular)
-                btn.contentTintColor = active ? preset.tint : .secondaryLabelColor
+                btn.isEnabled = true
+                btn.isActive = (btn.tag == preset.stopIndex)
             }
             if UserDefaults.standard.bool(forKey: PrefKeys.applyOnLaunch) {
-                footerStatusLabel.stringValue = "Launch: \(preset.shortTitle) · 2s refresh"
+                footerStatusLabel.stringValue = "Auto: \(preset.shortTitle) · 2s"
             } else {
                 footerStatusLabel.stringValue = "2s refresh"
             }
         } else {
-            profileBadge.set(text: "Custom", tint: .systemIndigo)
             let pl1 = readSysctlInt32("debug.xepm.pl1_mw") ?? 0
             let epp = readSysctlInt32("debug.xepm.epp") ?? -1
-            profileSpecLabel.stringValue = "Manual override (PL1 \(pl1 / 1000)W · EPP \(epp))"
-            for btn in presetButtons {
-                btn.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
-                btn.contentTintColor = .secondaryLabelColor
-            }
-            footerStatusLabel.stringValue = "Custom sysctl · 2s refresh"
+            profileSpecLabel.stringValue = "Custom · PL1 \(pl1 / 1000)W · EPP \(epp)"
+            profileCard.tintColor = nil
+            for btn in presetButtons { btn.isEnabled = true; btn.isActive = false }
+            footerStatusLabel.stringValue = "Custom · 2s"
         }
     }
 
@@ -1068,8 +1325,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let sensorSample = readSensorData().map(decodeSensor)
         if let button = statusItem.button {
-            let img = renderStatusBarImage(cpu: lastCpuText, gpuMhz: sensorSample?.gtActMhz)
-            button.image = img
+            button.image = renderStatusBarImage(cpu: lastCpuText, gpuMhz: sensorSample?.gtActMhz)
+        }
+
+        // Always record sparkline history even when popover is closed
+        let cpuColor: NSColor = lastCpuPct > 85 ? .systemRed : (lastCpuPct > 60 ? .systemOrange : .systemBlue)
+        cpuSpark.push(lastCpuPct / 100.0, color: cpuColor)
+        if let s = sensorSample {
+            gpuSpark.push(Double(s.gtActMhz) / 1250.0, color: .systemPurple)
         }
 
         if !showDetails {
@@ -1079,14 +1342,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // CPU card
         cpuValueLabel.stringValue = lastCpuText
-        let cpuColor: NSColor = lastCpuPct > 85 ? .systemRed : (lastCpuPct > 60 ? .systemOrange : .systemBlue)
         cpuBar.setProgress(lastCpuPct / 100.0, color: cpuColor)
 
         // RAM card
         if let ram = readRam() {
             let pct = ram.usedBytes / ram.totalBytes
-            ramValueLabel.stringValue = String(format: "%.1f / %.0f GiB", ram.usedBytes / 1073741824, ram.totalBytes / 1073741824)
-            ramSubLabel.stringValue = String(format: "%.0f%% memory pressure", pct * 100)
+            ramValueLabel.stringValue = String(format: "%.1f / %.0fG", ram.usedBytes / 1073741824, ram.totalBytes / 1073741824)
+            ramSubLabel.stringValue = String(format: "%.0f%% used", pct * 100)
             ramBar.setProgress(pct, color: pct > 0.85 ? .systemOrange : .systemTeal)
         } else {
             ramValueLabel.stringValue = "—"
@@ -1112,30 +1374,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             cpuSubLabel.stringValue = havePower ? String(format: "Pkg %.1fW · IA %.1fW", pkgW, iaW) : "Pkg — · IA —"
 
             let cap = readSysctlInt32("debug.xepm.gpu_max_mhz") ?? 0
-            let capSuffix = cap > 0 ? " (cap \(cap))" : ""
+            let capSuffix = cap > 0 ? " /\(cap)" : ""
             if s.gtActMhz > 0 {
                 gpuValueLabel.stringValue = "\(s.gtActMhz) MHz\(capSuffix)"
                 gpuBar.setProgress(Double(s.gtActMhz) / 1250.0, color: .systemPurple)
             } else {
-                gpuValueLabel.stringValue = "Idle (0 MHz)\(capSuffix)"
+                gpuValueLabel.stringValue = "Idle\(capSuffix)"
                 gpuBar.setProgress(0, color: .systemPurple)
             }
             gpuSubLabel.stringValue = havePower
-                ? String(format: "GPU %.1fW · req %u MHz", gtW, s.gtReqMhz)
+                ? String(format: "%.1fW · req %u", gtW, s.gtReqMhz)
                 : "req \(s.gtReqMhz) MHz"
 
-            tempValueLabel.stringValue = "\(s.pkgTempC) °C"
+            tempValueLabel.stringValue = "\(s.pkgTempC)°C"
             let tFrac = s.tjMaxC > 0 ? Double(s.pkgTempC) / Double(s.tjMaxC) : 0
             let tColor: NSColor = s.pkgTempC >= 90 ? .systemRed : (s.pkgTempC >= 78 ? .systemOrange : .systemGreen)
             tempBar.setProgress(tFrac, color: tColor)
-            tempSubLabel.stringValue = "Core \(s.coreTempC)° · TjMax \(s.tjMaxC)°"
+            tempSubLabel.stringValue = "Core \(s.coreTempC)° · Tj \(s.tjMaxC)°"
         } else {
-            cpuSubLabel.stringValue = "sensors unavailable"
+            cpuSubLabel.stringValue = "no sensors"
             gpuValueLabel.stringValue = "—"
-            gpuSubLabel.stringValue = "sensors unavailable"
+            gpuSubLabel.stringValue = "no sensors"
             gpuBar.setProgress(0, color: .systemPurple)
             tempValueLabel.stringValue = "—"
-            tempSubLabel.stringValue = "sensors unavailable"
+            tempSubLabel.stringValue = "no sensors"
             tempBar.setProgress(0, color: .systemGreen)
         }
 
