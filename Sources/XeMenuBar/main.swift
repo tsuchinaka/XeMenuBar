@@ -156,6 +156,8 @@ struct XeRuntimeInfo {
     var version = "not loaded"
     var flags: [String: String] = [:]
     var gucState: String?
+    var gucNoCCS: String?
+    var gucM3Patch: String?
     var slpcInfo: String?
 }
 
@@ -174,6 +176,8 @@ func xePlusInfo() -> XeRuntimeInfo {
         defer { IOObjectRelease(root) }
         for key in keys { info.flags[key] = registryProperty(root, key) ?? "?" }
         if let guc = registryProperty(root, "XeGuC") { info.gucState = guc }
+        info.gucNoCCS = registryProperty(root, "G15NoCCS")
+        info.gucM3Patch = registryProperty(root, "G15M3OficialPatch")
     }
     if info.gucState == nil {
         let res = IORegistryEntryFromPath(kIOMainPortDefault, "IOService:/IOResources")
@@ -184,6 +188,13 @@ func xePlusInfo() -> XeRuntimeInfo {
     }
     info.slpcInfo = readSysctlString("debug.g15g70slpc_info")
     return info
+}
+
+func parseFirstInt(after token: String, in text: String?) -> Int? {
+    guard let text, let range = text.range(of: token) else { return nil }
+    let tail = text[range.upperBound...].trimmingCharacters(in: .whitespaces)
+    let digits = tail.prefix(while: { $0.isNumber })
+    return Int(digits)
 }
 
 func readSysctlInt32(_ name: String) -> Int32? {
@@ -590,7 +601,8 @@ final class FlagChipView: NSView {
         }
     }
 
-    func setReady(_ isReady: Bool) {
+    func set(title: String, ready isReady: Bool) {
+        textLabel.stringValue = title
         ready = isReady
         updateLayer()
     }
@@ -700,7 +712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var metalLabel: NSTextField!
     private var vulkanLabel: NSTextField!
     private var gucDetailLabel: NSTextField!
-    private var flagChips: [String: FlagChipView] = [:]
+    private var flagChipList: [FlagChipView] = []
 
     // Footer
     private var footerStatusLabel: NSTextField!
@@ -957,10 +969,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         row2.spacing = 4
         row2.distribution = .fillEqually
 
-        flagChips.removeAll()
+        flagChipList.removeAll()
         for (idx, item) in Self.flagShortNames.enumerated() {
             let chip = FlagChipView(title: item.short)
-            flagChips[item.key] = chip
+            flagChipList.append(chip)
             if idx < 4 { row1.addArrangedSubview(chip) }
             else { row2.addArrangedSubview(chip) }
         }
@@ -1167,6 +1179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if enabled, let prof = readSysctlInt32("debug.xepm.profile"), presetForKernelId(prof) != nil {
             UserDefaults.standard.set(Int(prof), forKey: PrefKeys.preferredProfileId)
         }
+        if slpcActive { updateGucDetailLine() }
         syncProfileRow()
     }
 
@@ -1212,6 +1225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         applyingProfile = false
         profileStatusLabel.stringValue = "err \(err)"
+        if slpcActive { updateGucDetailLine() }
         syncProfileRow()
     }
 
@@ -1245,11 +1259,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             gucBadge.set(text: "HostRPS", tint: .secondaryLabelColor)
         }
 
+        let gucMode = (info.gucState != nil) || slpcActive
+        let chipStates: [(title: String, ok: Bool)]
+        if gucMode {
+            let gucSwapped = info.gucState?.contains("Swapped70") == true
+            let m3Ready = info.gucM3Patch == "Ready"
+            let noCcsOk = (info.gucNoCCS == "Yes") || (info.flags["TGLNoCCSReady"] == "Yes")
+            chipStates = [
+                ("GuC70", gucSwapped),
+                ("SLPC", slpcActive),
+                ("M3", m3Ready),
+                ("NoCCS", noCcsOk),
+                ("GSYNC", info.flags["TGLGSYNCDisableReady"] == "Yes"),
+                ("Fence", info.flags["TGLFenceKickReady"] == "Yes"),
+                ("B0", info.flags["TGLG4B0WorkaroundsReady"] == "Yes"),
+                ("Unified", info.flags["TGLUnifiedMemReady"] == "Yes"),
+            ]
+        } else {
+            chipStates = Self.flagShortNames.map { ($0.short, info.flags[$0.key] == "Yes") }
+        }
+
         var readyCount = 0
-        for item in Self.flagShortNames {
-            let ok = info.flags[item.key] == "Yes"
-            if ok { readyCount += 1 }
-            flagChips[item.key]?.setReady(ok)
+        for (idx, item) in chipStates.enumerated() where idx < flagChipList.count {
+            if item.ok { readyCount += 1 }
+            flagChipList[idx].set(title: item.title, ready: item.ok)
         }
 
         let metalOk = metalDevice != nil
@@ -1266,17 +1299,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             vulkanLabel.stringValue = vulkan.available ? "Vulkan: error" : "Vulkan: none"
         }
 
-        if let slpc = info.slpcInfo {
-            gucDetailLabel.stringValue = "SLPC: \(slpc)"
-        } else if let guc = info.gucState {
-            gucDetailLabel.stringValue = "XeGuC: \(guc)"
-        } else {
-            gucDetailLabel.stringValue = "Scheduler: HostRPS"
-        }
+        updateGucDetailLine(info.gucState)
 
         let mTag = metalOk ? "Metal" : "No Metal"
         let vTag = vkApi != nil ? "VK \(vkApi!)" : "No VK"
-        detailsSummaryLabel.stringValue = "\(mTag) · \(vTag) · \(readyCount)/\(Self.flagShortNames.count) flags"
+        detailsSummaryLabel.stringValue = "\(mTag) · \(vTag) · \(readyCount)/\(chipStates.count) flags"
+    }
+
+    private func updateGucDetailLine(_ gucState: String? = nil) {
+        if let slpc = readSysctlString("debug.g15g70slpc_info") {
+            let resets = parseFirstInt(after: "resets ", in: slpc) ?? 0
+            let hangs = max(resets - 1, 0)
+            let sba = readSysctlString("debug.g15g70sba_info")
+            let batches = parseFirstInt(after: "batches ", in: sba) ?? 0
+            let bStr = batches >= 1000 ? String(format: "%.1fk", Double(batches) / 1000.0) : "\(batches)"
+            let state = slpc.contains("RUNNING") ? "RUNNING" : "IDLE"
+            gucDetailLabel.stringValue = "GuC 70 · SLPC \(state) · \(hangs) hangs · \(bStr) batches"
+            gucDetailLabel.textColor = hangs > 0 ? .systemOrange : .secondaryLabelColor
+        } else if let guc = gucState {
+            gucDetailLabel.stringValue = "XeGuC: \(guc)"
+            gucDetailLabel.textColor = .secondaryLabelColor
+        } else {
+            gucDetailLabel.stringValue = "Scheduler: HostRPS"
+            gucDetailLabel.textColor = .secondaryLabelColor
+        }
     }
 
     private func syncProfileRow() {
@@ -1426,6 +1472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             tempBar.setProgress(0, color: .systemGreen)
         }
 
+        if slpcActive { updateGucDetailLine() }
         syncProfileRow()
     }
 }
