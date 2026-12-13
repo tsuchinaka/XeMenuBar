@@ -4,3 +4,4 @@ build/
 XeMenuBar.app/
 .DS_Store
 *.log
+handoff.md
