@@ -597,14 +597,13 @@ final class FlagChipView: NSView {
 }
 
 // Compact 2-line template icon for the macOS menu bar
-func renderStatusBarImage(cpu: String, gpuMhz: UInt32?) -> NSImage {
+func renderStatusBarImage(cpu: String, gpuText: String) -> NSImage {
     let font = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .semibold)
     let attrs: [NSAttributedString.Key: Any] = [
         .font: font,
         .foregroundColor: NSColor.black,
     ]
     let cpuStr = NSAttributedString(string: cpu, attributes: attrs)
-    let gpuText = gpuMhz.map { "\($0)M" } ?? "—M"
     let gpuStr = NSAttributedString(string: gpuText, attributes: attrs)
 
     let textWidth = max(cpuStr.size().width, gpuStr.size().width)
@@ -717,6 +716,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cachedStaticLoaded = false
     private var applyingProfile = false
     private var detailsExpanded = false
+    private var slpcActive = false
 
     private static let flagShortNames: [(key: String, short: String)] = [
         ("TGLNoCCSReady", "NoCCS"),
@@ -737,7 +737,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let button = statusItem.button {
             button.title = ""
             button.imagePosition = .imageOnly
-            button.image = renderStatusBarImage(cpu: "—%", gpuMhz: nil)
+            button.image = renderStatusBarImage(cpu: "—%", gpuText: "—")
             button.action = #selector(togglePopover)
             button.target = self
         }
@@ -1230,7 +1230,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // GuC / SLPC badge
-        if let slpc = info.slpcInfo, slpc.contains("RUNNING") {
+        slpcActive = (info.slpcInfo?.contains("RUNNING") == true)
+        if slpcActive {
             gucBadge.set(text: "GuC·SLPC", tint: .systemCyan)
         } else if let guc = info.gucState {
             if guc.contains("Swapped70") {
@@ -1324,19 +1325,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let showDetails = forceDetails || popover.isShown
 
         let sensorSample = readSensorData().map(decodeSensor)
+        var pkgW = 0.0, iaW = 0.0, gtW = 0.0
+        var havePower = false
+        if let s = sensorSample {
+            if let p = prevSensor, s.energyShift > 0, s.tsNs > p.tsNs {
+                let dt = Double(s.tsNs - p.tsNs) / 1e9
+                let unit = 1.0 / Double(1 << s.energyShift)
+                func watts(_ nowVal: UInt32, _ before: UInt32) -> Double { Double(nowVal &- before) * unit / dt }
+                pkgW = watts(s.pkgEnergy, p.pkgEnergy)
+                iaW = watts(s.iaEnergy, p.iaEnergy)
+                gtW = watts(s.gtEnergy, p.gtEnergy)
+                havePower = true
+            }
+            prevSensor = s
+        }
+
         if let button = statusItem.button {
-            button.image = renderStatusBarImage(cpu: lastCpuText, gpuMhz: sensorSample?.gtActMhz)
+            let gpuBarText: String
+            if let mhz = sensorSample?.gtActMhz, mhz > 0 {
+                gpuBarText = "\(mhz)M"
+            } else if slpcActive {
+                gpuBarText = havePower ? String(format: "%.1fW", gtW) : "SLPC"
+            } else if sensorSample != nil {
+                gpuBarText = "0M"
+            } else {
+                gpuBarText = "—M"
+            }
+            button.image = renderStatusBarImage(cpu: lastCpuText, gpuText: gpuBarText)
         }
 
         // Always record sparkline history even when popover is closed
         let cpuColor: NSColor = lastCpuPct > 85 ? .systemRed : (lastCpuPct > 60 ? .systemOrange : .systemBlue)
         cpuSpark.push(lastCpuPct / 100.0, color: cpuColor)
         if let s = sensorSample {
-            gpuSpark.push(Double(s.gtActMhz) / 1250.0, color: .systemPurple)
+            if s.gtActMhz > 0 {
+                gpuSpark.push(Double(s.gtActMhz) / 1250.0, color: .systemPurple)
+            } else if slpcActive, havePower {
+                gpuSpark.push(min(gtW / 12.0, 1.0), color: .systemCyan)
+            } else {
+                gpuSpark.push(0, color: .systemPurple)
+            }
         }
 
         if !showDetails {
-            if let s = sensorSample { prevSensor = s }
             return
         }
 
@@ -1358,19 +1389,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Sensors / GPU / Thermals
         if let s = sensorSample {
-            var pkgW = 0.0, iaW = 0.0, gtW = 0.0
-            var havePower = false
-            if let p = prevSensor, s.energyShift > 0, s.tsNs > p.tsNs {
-                let dt = Double(s.tsNs - p.tsNs) / 1e9
-                let unit = 1.0 / Double(1 << s.energyShift)
-                func watts(_ nowVal: UInt32, _ before: UInt32) -> Double { Double(nowVal &- before) * unit / dt }
-                pkgW = watts(s.pkgEnergy, p.pkgEnergy)
-                iaW = watts(s.iaEnergy, p.iaEnergy)
-                gtW = watts(s.gtEnergy, p.gtEnergy)
-                havePower = true
-            }
-            prevSensor = s
-
             cpuSubLabel.stringValue = havePower ? String(format: "Pkg %.1fW · IA %.1fW", pkgW, iaW) : "Pkg — · IA —"
 
             let cap = readSysctlInt32("debug.xepm.gpu_max_mhz") ?? 0
@@ -1378,13 +1396,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if s.gtActMhz > 0 {
                 gpuValueLabel.stringValue = "\(s.gtActMhz) MHz\(capSuffix)"
                 gpuBar.setProgress(Double(s.gtActMhz) / 1250.0, color: .systemPurple)
+                gpuSubLabel.stringValue = havePower
+                    ? String(format: "%.1fW · req %u", gtW, s.gtReqMhz)
+                    : "req \(s.gtReqMhz) MHz"
+            } else if slpcActive {
+                gpuValueLabel.stringValue = havePower ? String(format: "SLPC %.1fW", gtW) : "SLPC Auto"
+                gpuBar.setProgress(havePower ? min(gtW / 12.0, 1.0) : 0.15, color: .systemCyan)
+                gpuSubLabel.stringValue = "GuC 70 · 100–1250 MHz"
             } else {
                 gpuValueLabel.stringValue = "Idle\(capSuffix)"
                 gpuBar.setProgress(0, color: .systemPurple)
+                gpuSubLabel.stringValue = havePower
+                    ? String(format: "%.1fW · req %u", gtW, s.gtReqMhz)
+                    : "req \(s.gtReqMhz) MHz"
             }
-            gpuSubLabel.stringValue = havePower
-                ? String(format: "%.1fW · req %u", gtW, s.gtReqMhz)
-                : "req \(s.gtReqMhz) MHz"
 
             tempValueLabel.stringValue = "\(s.pkgTempC)°C"
             let tFrac = s.tjMaxC > 0 ? Double(s.pkgTempC) / Double(s.tjMaxC) : 0
