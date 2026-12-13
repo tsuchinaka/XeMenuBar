@@ -261,17 +261,23 @@ struct PowerPreset {
     let fullTitle: String
     let summary: String
     let tint: NSColor
+    let slpcMinMhz: Int32
+    let slpcMaxMhz: Int32
 }
 
 let kPowerPresets: [PowerPreset] = [
     PowerPreset(stopIndex: 0, kernelId: 2, shortTitle: "Quiet", fullTitle: "Quiet",
-                summary: "15W · 750 MHz cap · EPP 192", tint: .systemTeal),
+                summary: "15W · 100–750 MHz · EPP 192", tint: .systemTeal,
+                slpcMinMhz: 100, slpcMaxMhz: 750),
     PowerPreset(stopIndex: 1, kernelId: 0, shortTitle: "Balanced", fullTitle: "Balanced",
-                summary: "28W · Stock HostRPS · PP0 4/28", tint: .systemBlue),
+                summary: "28W · 350–1250 MHz · Balanced", tint: .systemBlue,
+                slpcMinMhz: 350, slpcMaxMhz: 1250),
     PowerPreset(stopIndex: 2, kernelId: 3, shortTitle: "GPU", fullTitle: "GPU Focus",
-                summary: "28W · 800+ MHz floor · iGPU Prio", tint: .systemPurple),
+                summary: "28W · 800–1250 MHz · iGPU Prio", tint: .systemPurple,
+                slpcMinMhz: 800, slpcMaxMhz: 1250),
     PowerPreset(stopIndex: 3, kernelId: 1, shortTitle: "Perf", fullTitle: "Performance",
-                summary: "28W · 650+ MHz floor · EPP 64", tint: .systemOrange),
+                summary: "28W · 650–1250 MHz · EPP 64", tint: .systemOrange,
+                slpcMinMhz: 650, slpcMaxMhz: 1250),
 ]
 
 func presetForKernelId(_ id: Int32) -> PowerPreset? {
@@ -802,6 +808,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if readSysctlInt32("debug.xepm.profile") != saved {
             _ = writeSysctlInt32("debug.xepm.profile", saved)
         }
+        if let preset = presetForKernelId(saved) {
+            _ = writeSysctlInt32("debug.g15g70slpc_max_mhz", preset.slpcMaxMhz)
+            _ = writeSysctlInt32("debug.g15g70slpc_min_mhz", preset.slpcMinMhz)
+        }
     }
 
     private func makeMetricCard(icon: String, tint: NSColor, title: String, withSparkline: Bool)
@@ -1224,6 +1234,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let err = writeSysctlInt32("debug.xepm.profile", preset.kernelId)
         if err == 0 {
+            _ = writeSysctlInt32("debug.g15g70slpc_max_mhz", preset.slpcMaxMhz)
+            _ = writeSysctlInt32("debug.g15g70slpc_min_mhz", preset.slpcMinMhz)
             UserDefaults.standard.set(Int(preset.kernelId), forKey: PrefKeys.preferredProfileId)
             profileStatusLabel.stringValue = ""
             applyingProfile = false
@@ -1482,9 +1494,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ? String(format: "%.1fW · req %u", gtW, s.gtReqMhz)
                     : "req \(s.gtReqMhz) MHz"
             } else if slpcActive {
+                let sMin = readSysctlInt32("debug.g15g70slpc_min_mhz") ?? 100
+                let sMax = readSysctlInt32("debug.g15g70slpc_max_mhz") ?? 1250
                 gpuValueLabel.stringValue = havePower ? String(format: "SLPC %.1fW", gtW) : "SLPC Auto"
                 gpuBar.setProgress(havePower ? min(gtW / 12.0, 1.0) : 0.15, color: .systemCyan)
-                gpuSubLabel.stringValue = "GuC 70 · 100–1250 MHz"
+                gpuSubLabel.stringValue = "GuC 70 · \(sMin)–\(sMax) MHz"
             } else {
                 gpuValueLabel.stringValue = "Idle\(capSuffix)"
                 gpuBar.setProgress(0, color: .systemPurple)
