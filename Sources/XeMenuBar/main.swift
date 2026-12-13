@@ -105,6 +105,35 @@ func cfStringValue(_ ref: CFTypeRef?) -> String? {
     if tid == CFBooleanGetTypeID() { return (ref as! NSNumber).boolValue ? "Yes" : "No" }
     if tid == CFStringGetTypeID() { return (ref as! CFString) as String }
     if tid == CFNumberGetTypeID() { return (ref as! NSNumber).stringValue }
+    if tid == CFDataGetTypeID() {
+        let data = (ref as! CFData) as Data
+        if let str = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\0 \t\r\n")), !str.isEmpty {
+            return str
+        }
+    }
+    return nil
+}
+
+func igpuModelName() -> String? {
+    var iter: io_iterator_t = IO_OBJECT_NULL
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &iter) == KERN_SUCCESS else {
+        return nil
+    }
+    defer { IOObjectRelease(iter) }
+    while true {
+        let entry = IOIteratorNext(iter)
+        if entry == IO_OBJECT_NULL { break }
+        defer { IOObjectRelease(entry) }
+        if registryProperty(entry, "XePlusMetalFamily") != nil,
+           let model = registryProperty(entry, "model") {
+            return model
+        }
+        if let model = registryProperty(entry, "model"),
+           model.localizedCaseInsensitiveContains("Intel") {
+            return model
+        }
+    }
     return nil
 }
 
@@ -1287,7 +1316,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let metalOk = metalDevice != nil
         if let device = metalDevice {
-            metalLabel.stringValue = "Metal: \(device.name) · \(device.recommendedMaxWorkingSetSize / 1048576) MB"
+            let resolvedName: String
+            if device.name.localizedCaseInsensitiveContains("Unknown"),
+               let model = igpuModelName() {
+                resolvedName = model
+            } else {
+                resolvedName = device.name
+            }
+            metalLabel.stringValue = "Metal: \(resolvedName) · \(device.recommendedMaxWorkingSetSize / 1048576) MB"
         } else {
             metalLabel.stringValue = "Metal: no device"
         }
