@@ -1419,6 +1419,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let showDetails = forceDetails || popover.isShown
 
         let sensorSample = readSensorData().map(decodeSensor)
+        let liveGtMhz: UInt32 = {
+            if let m = sensorSample?.gtActMhz, m > 0 { return m }
+            if slpcActive, let gm = readSysctlInt32("debug.g15g70gt_act_mhz"), gm > 0 {
+                return UInt32(gm)
+            }
+            return 0
+        }()
         var pkgW = 0.0, iaW = 0.0, gtW = 0.0
         var havePower = false
         if let s = sensorSample {
@@ -1436,8 +1443,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if let button = statusItem.button {
             let gpuBarText: String
-            if let mhz = sensorSample?.gtActMhz, mhz > 0 {
-                gpuBarText = "\(mhz)M"
+            if liveGtMhz > 0 {
+                gpuBarText = "\(liveGtMhz)M"
             } else if slpcActive {
                 gpuBarText = havePower ? String(format: "%.1fW", gtW) : "SLPC"
             } else if sensorSample != nil {
@@ -1451,9 +1458,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Always record sparkline history even when popover is closed
         let cpuColor: NSColor = lastCpuPct > 85 ? .systemRed : (lastCpuPct > 60 ? .systemOrange : .systemBlue)
         cpuSpark.push(lastCpuPct / 100.0, color: cpuColor)
-        if let s = sensorSample {
-            if s.gtActMhz > 0 {
-                gpuSpark.push(Double(s.gtActMhz) / 1250.0, color: .systemPurple)
+        if sensorSample != nil {
+            if liveGtMhz > 0 {
+                gpuSpark.push(Double(liveGtMhz) / 1250.0, color: slpcActive ? .systemCyan : .systemPurple)
             } else if slpcActive, havePower {
                 gpuSpark.push(min(gtW / 12.0, 1.0), color: .systemCyan)
             } else {
@@ -1487,14 +1494,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             let cap = readSysctlInt32("debug.xepm.gpu_max_mhz") ?? 0
             let capSuffix = cap > 0 ? " /\(cap)" : ""
-            if s.gtActMhz > 0 {
-                gpuValueLabel.stringValue = "\(s.gtActMhz) MHz\(capSuffix)"
-                gpuBar.setProgress(Double(s.gtActMhz) / 1250.0, color: .systemPurple)
-                gpuSubLabel.stringValue = havePower
-                    ? String(format: "%.1fW · req %u", gtW, s.gtReqMhz)
-                    : "req \(s.gtReqMhz) MHz"
+            if liveGtMhz > 0 {
+                gpuValueLabel.stringValue = "\(liveGtMhz) MHz\(capSuffix)"
+                gpuBar.setProgress(Double(liveGtMhz) / 1250.0, color: slpcActive ? .systemCyan : .systemPurple)
+                if slpcActive {
+                    let sMin = readSysctlInt32("debug.g15g70slpc_min_mhz") ?? 350
+                    let sMax = readSysctlInt32("debug.g15g70slpc_max_mhz") ?? 1250
+                    gpuSubLabel.stringValue = havePower
+                        ? String(format: "%.1fW · SLPC %d–%d", gtW, sMin, sMax)
+                        : "SLPC \(sMin)–\(sMax) MHz"
+                } else {
+                    gpuSubLabel.stringValue = havePower
+                        ? String(format: "%.1fW · req %u", gtW, s.gtReqMhz)
+                        : "req \(s.gtReqMhz) MHz"
+                }
             } else if slpcActive {
-                let sMin = readSysctlInt32("debug.g15g70slpc_min_mhz") ?? 100
+                let sMin = readSysctlInt32("debug.g15g70slpc_min_mhz") ?? 350
                 let sMax = readSysctlInt32("debug.g15g70slpc_max_mhz") ?? 1250
                 gpuValueLabel.stringValue = havePower ? String(format: "SLPC %.1fW", gtW) : "SLPC Auto"
                 gpuBar.setProgress(havePower ? min(gtW / 12.0, 1.0) : 0.15, color: .systemCyan)
