@@ -31,7 +31,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     override init() {
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 340),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 380),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -39,7 +39,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         super.init()
         window.title = "XeMenuBar Settings"
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 520, height: 320)
+        window.minSize = NSSize(width: 520, height: 360)
         window.delegate = self
 
         for popup in [stylePopup, primaryPopup, secondaryPopup, displayModePopup,
@@ -115,8 +115,27 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let l = NSTextField(labelWithString: text)
         l.font = NSFont.systemFont(ofSize: 11)
         l.textColor = .secondaryLabelColor
+        // Real wrapping label: without this the field takes its one-line
+        // intrinsic width, which inflates the tab and the whole window.
+        l.maximumNumberOfLines = 0
         l.lineBreakMode = .byWordWrapping
+        l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        l.setContentHuggingPriority(.defaultLow, for: .horizontal)
         return l
+    }
+
+    /// Adds a note pinned to the stack width (minus its 14 pt edge insets)
+    /// so it wraps instead of stretching the window.
+    private func addNote(_ text: String, to stack: NSStackView) {
+        let l = note(text)
+        stack.addArrangedSubview(l)
+        l.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
+    }
+
+    private func addRow(_ label: String, _ control: NSView, to stack: NSStackView) {
+        let r = row(label, control)
+        stack.addArrangedSubview(r)
+        r.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -28).isActive = true
     }
 
     private func makeMenuBarTab() -> NSView {
@@ -125,10 +144,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         stack.alignment = .leading
         stack.spacing = 12
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
-        stack.addArrangedSubview(row("Menu-bar style", stylePopup))
-        stack.addArrangedSubview(row("Primary metric", primaryPopup))
-        stack.addArrangedSubview(row("Second line (stacked)", secondaryPopup))
-        stack.addArrangedSubview(note("Stacked shows two lines; Compact shows only the primary metric; Icons only and Text only drop one element. Right-click the menu-bar item to reopen this window."))
+        addRow("Menu-bar style", stylePopup, to: stack)
+        addRow("Primary metric", primaryPopup, to: stack)
+        addRow("Second line (stacked)", secondaryPopup, to: stack)
+        addNote("Stacked shows two lines; Compact shows only the primary metric; Icons only and Text only drop one element. Right-click the menu-bar item to reopen this window.", to: stack)
         return stack
     }
 
@@ -138,15 +157,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         stack.alignment = .leading
         stack.spacing = 12
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
-        stack.addArrangedSubview(note("Telemetry cards (at least one stays on):"))
+        addNote("Telemetry cards (at least one stays on):", to: stack)
         let boxes = NSStackView(views: [cpuCardBox, gpuCardBox, ramCardBox, tempCardBox])
         boxes.orientation = .horizontal
         boxes.spacing = 16
+        boxes.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -28).isActive = true
         stack.addArrangedSubview(boxes)
-        stack.addArrangedSubview(row("Metric display", displayModePopup))
-        stack.addArrangedSubview(row("Refresh every", refreshPopup))
-        stack.addArrangedSubview(row("Auto-dismiss popover", autoDismissPopup))
-        stack.addArrangedSubview(note("Percent + bar pairs each value with its bar; Graph swaps the bars for full-width sparklines; Minimal is text only. Auto-dismiss closes the popover after inactivity — clicking outside, pressing Esc, or clicking the menu-bar item again always closes it too."))
+        addRow("Metric display", displayModePopup, to: stack)
+        addRow("Refresh every", refreshPopup, to: stack)
+        addRow("Auto-dismiss popover", autoDismissPopup, to: stack)
+        addNote("Percent + bar pairs each value with its bar; Graph swaps the bars for full-width sparklines; Minimal is text only. Auto-dismiss closes the popover after inactivity — clicking outside, pressing Esc, or clicking the menu-bar item again always closes it too.", to: stack)
         return stack
     }
 
@@ -157,9 +177,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         stack.spacing = 12
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
         stack.addArrangedSubview(applyOnLaunchBox)
-        stack.addArrangedSubview(row("Preferred profile", preferredPopup))
+        addRow("Preferred profile", preferredPopup, to: stack)
         stack.addArrangedSubview(loginItemBox)
-        stack.addArrangedSubview(note("Apply-on-launch writes the preferred profile (and its SLPC range) to the kernel sysctls at startup. The popover presets still switch profiles live at any time."))
+        addNote("Apply-on-launch writes the preferred profile (and its SLPC range) to the kernel sysctls at startup. The popover presets still switch profiles live at any time.", to: stack)
         return stack
     }
 
