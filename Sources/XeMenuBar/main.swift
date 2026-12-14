@@ -670,6 +670,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var settings = AppSettings.load()
     private var settingsController: SettingsWindowController?
     private var eventMonitor: Any?
+    private var moveMonitor: Any?
+    private var kmutilLoading = false
     private var autoDismissItem: DispatchWorkItem?
     private var lastAutoDismissReset = Date.distantPast
     private var lastStatusKey = ""
@@ -755,7 +757,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     ]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.prohibited)
+        // Accessory for the app's whole life: no dock icon, but windows can
+        // become key normally. Flipping between .prohibited and .accessory
+        // around the settings window/popover retriggered activation stalls.
+        NSApp.setActivationPolicy(.accessory)
+        // Accessory status-item apps have no visible windows most of the
+        // time, which otherwise lets Automatic Termination kill us seconds
+        // after LaunchServices starts the app. Opt out permanently.
+        ProcessInfo.processInfo.disableAutomaticTermination("XeMenuBar lives in the menu bar with no visible windows")
         detailsExpanded = UserDefaults.standard.bool(forKey: PrefKeys.detailsExpanded)
 
         settings = AppSettings.load()
@@ -781,6 +790,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         applySavedProfileOnLaunchIfEnabled()
         refresh()
         restartTimer()
+        // Build the settings window off the critical path so the first
+        // click on Settings never pays its construction cost.
+        DispatchQueue.main.async { [weak self] in _ = self?.settingsControllerIfNeeded() }
     }
 
     private func restartTimer() {
@@ -794,22 +806,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         timer = t
     }
 
-    /// Esc closes the popover; mouse movement feeds the auto-dismiss timer.
+    /// Esc closes the popover. Key events are rare, so this monitor is
+    /// cheap to keep for the app's life.
     private func installEventMonitors() {
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .mouseMoved]) { [weak self] event in
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            if event.type == .keyDown, event.keyCode == 53, popover.isShown {
+            if event.keyCode == 53, popover.isShown {
                 popover.performClose(nil)
                 return nil
             }
-            if event.type == .mouseMoved, popover.isShown, settings.autoDismissSeconds > 0 {
-                let now = Date()
-                if now.timeIntervalSince(lastAutoDismissReset) > 1.0 {
-                    lastAutoDismissReset = now
-                    scheduleAutoDismiss()
-                }
+            return event
+        }
+    }
+
+    /// Mouse-move feed for auto-dismiss, installed only while the popover
+    /// is shown (and only when auto-dismiss is on) instead of taxing every
+    /// mouse-move event the app ever sees.
+    private func installMoveMonitorIfNeeded() {
+        guard moveMonitor == nil, settings.autoDismissSeconds > 0 else { return }
+        moveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+            guard let self, popover.isShown else { return event }
+            let now = Date()
+            if now.timeIntervalSince(lastAutoDismissReset) > 1.0 {
+                lastAutoDismissReset = now
+                scheduleAutoDismiss()
             }
             return event
+        }
+    }
+
+    private func removeMoveMonitor() {
+        if let moveMonitor {
+            NSEvent.removeMonitor(moveMonitor)
+            self.moveMonitor = nil
         }
     }
 
@@ -829,6 +858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverDidClose(_ notification: Notification) {
         cancelAutoDismiss()
+        removeMoveMonitor()
     }
 
     private func applySavedProfileOnLaunchIfEnabled() {
@@ -1248,54 +1278,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             refresh(forceDetails: true)
             lastAutoDismissReset = Date()
+            installMoveMonitorIfNeeded()
             scheduleAutoDismiss()
         }
     }
 
+    private func settingsControllerIfNeeded() -> SettingsWindowController {
+        if let settingsController { return settingsController }
+        let controller = SettingsWindowController()
+        controller.onSettingsChanged = { [weak self] newSettings in
+            guard let self else { return }
+            settings = newSettings
+            settings.save()
+            applySettingsToUI()
+            restartTimer()
+            lastStatusKey = ""
+            refresh(forceDetails: true)
+            installMoveMonitorIfNeeded()
+            if popover.isShown { scheduleAutoDismiss() }
+        }
+        controller.onLaunchProfileChanged = { [weak self] applyOnLaunch, preferredKernelId in
+            guard let self else { return }
+            let defaults = UserDefaults.standard
+            defaults.set(applyOnLaunch, forKey: PrefKeys.applyOnLaunch)
+            if let preferredKernelId {
+                defaults.set(Int(preferredKernelId), forKey: PrefKeys.preferredProfileId)
+            }
+            launchToggle?.state = applyOnLaunch ? .on : .off
+            if slpcActive { updateGucDetailLine(force: true) }
+        }
+        controller.onLoginItemChanged = { [weak self] enabled in
+            SettingsWindowController.setLoginItem(enabled)
+            self?.settingsController?.syncLoginItem(SettingsWindowController.loginItemEnabled())
+        }
+        settingsController = controller
+        return controller
+    }
+
     @objc private func openSettings() {
         if popover.isShown { popover.performClose(nil) }
-        if settingsController == nil {
-            let controller = SettingsWindowController()
-            controller.onSettingsChanged = { [weak self] newSettings in
-                guard let self else { return }
-                settings = newSettings
-                settings.save()
-                applySettingsToUI()
-                restartTimer()
-                lastStatusKey = ""
-                refresh(forceDetails: true)
-                if popover.isShown { scheduleAutoDismiss() }
-            }
-            controller.onLaunchProfileChanged = { [weak self] applyOnLaunch, preferredKernelId in
-                guard let self else { return }
-                let defaults = UserDefaults.standard
-                defaults.set(applyOnLaunch, forKey: PrefKeys.applyOnLaunch)
-                if let preferredKernelId {
-                    defaults.set(Int(preferredKernelId), forKey: PrefKeys.preferredProfileId)
-                }
-                launchToggle?.state = applyOnLaunch ? .on : .off
-                if slpcActive { updateGucDetailLine(force: true) }
-            }
-            controller.onLoginItemChanged = { [weak self] enabled in
-                SettingsWindowController.setLoginItem(enabled)
-                self?.settingsController?.syncLoginItem(SettingsWindowController.loginItemEnabled())
-            }
-            controller.onClose = { [weak self] in
-                guard let self, !popover.isShown else { return }
-                NSApp.setActivationPolicy(.prohibited)
-            }
-            settingsController = controller
+        let controller = settingsControllerIfNeeded()
+        // Present on the next run-loop turn, after any popover close
+        // animation has started, instead of fighting it synchronously.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let defaults = UserDefaults.standard
+            let preferred = defaults.object(forKey: PrefKeys.preferredProfileId) != nil
+                ? Int32(defaults.integer(forKey: PrefKeys.preferredProfileId)) : nil
+            controller.present(
+                settings: settings,
+                applyOnLaunch: defaults.bool(forKey: PrefKeys.applyOnLaunch),
+                preferredKernelId: preferred,
+                loginEnabled: SettingsWindowController.loginItemEnabled()
+            )
         }
-        NSApp.setActivationPolicy(.accessory)
-        let defaults = UserDefaults.standard
-        let preferred = defaults.object(forKey: PrefKeys.preferredProfileId) != nil
-            ? Int32(defaults.integer(forKey: PrefKeys.preferredProfileId)) : nil
-        settingsController?.present(
-            settings: settings,
-            applyOnLaunch: defaults.bool(forKey: PrefKeys.applyOnLaunch),
-            preferredKernelId: preferred,
-            loginEnabled: SettingsWindowController.loginItemEnabled()
-        )
     }
 
     private func applySettingsToUI() {
@@ -1420,11 +1456,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: - Refresh
 
+    /// `kmutil showloaded` can take seconds cold; never run it on the main
+    /// thread. The registry version shows immediately and the badge is
+    /// corrected when the probe lands.
+    private func loadKmutilVersionAsync() {
+        guard !kmutilLoading, Self.cachedXePlusVersion == nil else { return }
+        kmutilLoading = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let version = loadedXePlusVersionViaKmutil()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                kmutilLoading = false
+                if let version {
+                    Self.cachedXePlusVersion = version
+                    if version == "not loaded" {
+                        versionBadge.set(text: "Off", tint: .systemOrange)
+                    } else {
+                        versionBadge.set(text: "v\(version)", tint: .systemGreen)
+                    }
+                }
+            }
+        }
+    }
+
     private func loadStaticRowsOnce() {
         guard !cachedStaticLoaded else { return }
         cachedStaticLoaded = true
         let info = xePlusInfo()
-        if Self.cachedXePlusVersion == nil { Self.cachedXePlusVersion = loadedXePlusVersionViaKmutil() }
+        if Self.cachedXePlusVersion == nil { loadKmutilVersionAsync() }
         let ver = Self.cachedXePlusVersion ?? info.version
         if ver == "not loaded" {
             versionBadge.set(text: "Off", tint: .systemOrange)

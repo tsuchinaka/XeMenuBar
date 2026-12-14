@@ -161,8 +161,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let boxes = NSStackView(views: [cpuCardBox, gpuCardBox, ramCardBox, tempCardBox])
         boxes.orientation = .horizontal
         boxes.spacing = 16
-        boxes.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -28).isActive = true
         stack.addArrangedSubview(boxes)
+        // After addArrangedSubview: activating a two-view constraint before
+        // the views share a hierarchy throws in AutoLayout.
+        boxes.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -28).isActive = true
         addRow("Metric display", displayModePopup, to: stack)
         addRow("Refresh every", refreshPopup, to: stack)
         addRow("Auto-dismiss popover", autoDismissPopup, to: stack)
