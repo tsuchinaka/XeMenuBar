@@ -491,24 +491,33 @@ final class SparklineView: NSView {
     private var samples: [Double] = []
     private let maxSamples = 20
     private var strokeColor: NSColor = .systemBlue
+    private var heightConstraint: NSLayoutConstraint?
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+    init(height: CGFloat = 14, fixedWidth: Bool = true) {
+        super.init(frame: .zero)
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 46),
-            heightAnchor.constraint(equalToConstant: 14),
-        ])
+        let hc = heightAnchor.constraint(equalToConstant: height)
+        hc.isActive = true
+        heightConstraint = hc
+        if fixedWidth {
+            widthAnchor.constraint(equalToConstant: 46).isActive = true
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    func setHeight(_ height: CGFloat) {
+        heightConstraint?.constant = height
+    }
 
     func push(_ value: Double, color: NSColor) {
         strokeColor = color
         samples.append(min(max(value, 0), 1))
         if samples.count > maxSamples { samples.removeFirst(samples.count - maxSamples) }
-        needsDisplay = true
+        // Hidden views (closed popover) keep their history without
+        // scheduling redraws nobody will see.
+        if window != nil { needsDisplay = true }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -643,63 +652,12 @@ final class FlagChipView: NSView {
     }
 }
 
-// Compact 2-line template icon for the macOS menu bar
-func renderStatusBarImage(cpu: String, gpuText: String) -> NSImage {
-    let font = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .semibold)
-    let attrs: [NSAttributedString.Key: Any] = [
-        .font: font,
-        .foregroundColor: NSColor.black,
-    ]
-    let cpuStr = NSAttributedString(string: cpu, attributes: attrs)
-    let gpuStr = NSAttributedString(string: gpuText, attributes: attrs)
-
-    let textWidth = max(cpuStr.size().width, gpuStr.size().width)
-    let leftPad: CGFloat = 3
-    let iconColW: CGFloat = 10
-    let gap: CGFloat = 2.5
-    let rightPad: CGFloat = 3
-    let width = max(50, ceil(leftPad + iconColW + gap + textWidth + rightPad))
-    let height: CGFloat = 22
-
-    let img = NSImage(size: NSSize(width: width, height: height), flipped: true) { _ in
-        let symCfg = NSImage.SymbolConfiguration(pointSize: 8.0, weight: .semibold)
-        func drawIcon(_ name: String, in rect: NSRect) {
-            guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-                .withSymbolConfiguration(symCfg) else { return }
-            let tinted = NSImage(size: base.size, flipped: false) { r in
-                base.draw(in: r)
-                NSColor.black.set()
-                r.fill(using: .sourceAtop)
-                return true
-            }
-            let aspect = base.size.height > 0 ? base.size.width / base.size.height : 1.0
-            let drawH = min(rect.height, 9.0)
-            let drawW = min(rect.width, drawH * aspect)
-            let dest = NSRect(
-                x: rect.midX - drawW / 2.0,
-                y: rect.midY - drawH / 2.0,
-                width: drawW,
-                height: drawH
-            )
-            tinted.draw(in: dest, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
-        }
-
-        drawIcon("cpu", in: NSRect(x: leftPad, y: 1.5, width: iconColW, height: 9.0))
-        drawIcon("display", in: NSRect(x: leftPad, y: 11.0, width: iconColW, height: 9.0))
-
-        let textX = leftPad + iconColW + gap
-        cpuStr.draw(at: NSPoint(x: textX, y: 1.0))
-        gpuStr.draw(at: NSPoint(x: textX, y: 10.5))
-        return true
-    }
-    img.isTemplate = true
-    return img
-}
+// The menu-bar status image is rendered by StatusIconRenderer (StatusIcon.swift).
 
 // MARK: - App
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private enum PrefKeys {
         static let applyOnLaunch = "XeMenuBarApplyProfileOnLaunch"
         static let preferredProfileId = "XeMenuBarPreferredProfileId"
@@ -709,6 +667,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var timer: Timer?
+    private var settings = AppSettings.load()
+    private var settingsController: SettingsWindowController?
+    private var eventMonitor: Any?
+    private var autoDismissItem: DispatchWorkItem?
+    private var lastAutoDismissReset = Date.distantPast
+    private var lastStatusKey = ""
+    private var slpcRangeCache: (min: Int32, max: Int32, at: Date)?
+    private var lastGucDetailUpdate = Date.distantPast
 
     // Header
     private var versionBadge: PillBadgeView!
@@ -732,6 +698,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var tempValueLabel: NSTextField!
     private var tempSubLabel: NSTextField!
     private var tempBar: MetricBarView!
+
+    // Full-width sparklines (graph mode) and the card/grid refs settings toggle
+    private var cpuFullSpark: SparklineView!
+    private var gpuFullSpark: SparklineView!
+    private var ramFullSpark: SparklineView!
+    private var tempFullSpark: SparklineView!
+    private var cpuCard: GlassCardView!
+    private var gpuCard: GlassCardView!
+    private var ramCard: GlassCardView!
+    private var tempCard: GlassCardView!
+    private var gridTopStack: NSStackView!
+    private var gridMidStack: NSStackView!
 
     // Profile
     private var profileCard: GlassCardView!
@@ -780,11 +758,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.prohibited)
         detailsExpanded = UserDefaults.standard.bool(forKey: PrefKeys.detailsExpanded)
 
+        settings = AppSettings.load()
+
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.title = ""
             button.imagePosition = .imageOnly
-            button.image = renderStatusBarImage(cpu: "—%", gpuText: "—")
+            button.image = StatusIconRenderer.render(
+                style: settings.statusStyle, primary: settings.statusPrimary,
+                secondary: settings.statusSecondary, values: StatusValues())
             button.action = #selector(togglePopover)
             button.target = self
         }
@@ -792,12 +774,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = makeContent()
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
 
+        installEventMonitors()
+        applySettingsToUI()
         applySavedProfileOnLaunchIfEnabled()
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        restartTimer()
+    }
+
+    private func restartTimer() {
+        timer?.invalidate()
+        let interval = TimeInterval(max(settings.refreshSeconds, 1))
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        // Let the run loop coalesce wakeups instead of firing exactly on time.
+        t.tolerance = interval * 0.25
+        timer = t
+    }
+
+    /// Esc closes the popover; mouse movement feeds the auto-dismiss timer.
+    private func installEventMonitors() {
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .mouseMoved]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .keyDown, event.keyCode == 53, popover.isShown {
+                popover.performClose(nil)
+                return nil
+            }
+            if event.type == .mouseMoved, popover.isShown, settings.autoDismissSeconds > 0 {
+                let now = Date()
+                if now.timeIntervalSince(lastAutoDismissReset) > 1.0 {
+                    lastAutoDismissReset = now
+                    scheduleAutoDismiss()
+                }
+            }
+            return event
+        }
+    }
+
+    private func scheduleAutoDismiss() {
+        autoDismissItem?.cancel()
+        autoDismissItem = nil
+        guard settings.autoDismissSeconds > 0, popover.isShown else { return }
+        let item = DispatchWorkItem { [weak self] in self?.popover.performClose(nil) }
+        autoDismissItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(settings.autoDismissSeconds), execute: item)
+    }
+
+    private func cancelAutoDismiss() {
+        autoDismissItem?.cancel()
+        autoDismissItem = nil
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        cancelAutoDismiss()
     }
 
     private func applySavedProfileOnLaunchIfEnabled() {
@@ -815,7 +846,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func makeMetricCard(icon: String, tint: NSColor, title: String, withSparkline: Bool)
-        -> (card: GlassCardView, value: NSTextField, sub: NSTextField, bar: MetricBarView, spark: SparklineView?) {
+        -> (card: GlassCardView, value: NSTextField, sub: NSTextField, bar: MetricBarView, spark: SparklineView?, fullSpark: SparklineView) {
         let card = GlassCardView(cornerRadius: 11)
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -842,7 +873,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         var spark: SparklineView? = nil
         if withSparkline {
-            let sp = SparklineView(frame: .zero)
+            let sp = SparklineView(height: 14, fixedWidth: true)
             topRow.addArrangedSubview(sp)
             spark = sp
         }
@@ -852,6 +883,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         valueLbl.lineBreakMode = .byTruncatingTail
 
         let bar = MetricBarView(frame: .zero)
+        // Full-width sparkline: the visible graph in graph mode, hidden otherwise.
+        let fullSpark = SparklineView(height: 16, fixedWidth: false)
         let subLbl = NSTextField(labelWithString: "—")
         subLbl.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
         subLbl.textColor = .secondaryLabelColor
@@ -860,6 +893,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stack.addArrangedSubview(topRow)
         stack.addArrangedSubview(valueLbl)
         stack.addArrangedSubview(bar)
+        stack.addArrangedSubview(fullSpark)
         stack.addArrangedSubview(subLbl)
 
         card.bodyView.addSubview(stack)
@@ -870,8 +904,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stack.bottomAnchor.constraint(equalTo: card.bodyView.bottomAnchor, constant: -6),
             topRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             bar.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            fullSpark.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
-        return (card, valueLbl, subLbl, bar, spark)
+        return (card, valueLbl, subLbl, bar, spark, fullSpark)
     }
 
     private func makeProfileCard() -> GlassCardView {
@@ -1086,25 +1121,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 2x2 Compact Telemetry Grid (with sparklines on CPU & iGPU)
         let cpuM = makeMetricCard(icon: "cpu", tint: .systemBlue, title: "CPU", withSparkline: true)
         cpuValueLabel = cpuM.value; cpuSubLabel = cpuM.sub; cpuBar = cpuM.bar; cpuSpark = cpuM.spark
+        cpuFullSpark = cpuM.fullSpark; cpuCard = cpuM.card
 
         let gpuM = makeMetricCard(icon: "display", tint: .systemPurple, title: "iGPU", withSparkline: true)
         gpuValueLabel = gpuM.value; gpuSubLabel = gpuM.sub; gpuBar = gpuM.bar; gpuSpark = gpuM.spark
+        gpuFullSpark = gpuM.fullSpark; gpuCard = gpuM.card
 
         let gridTop = NSStackView(views: [cpuM.card, gpuM.card])
         gridTop.orientation = .horizontal
         gridTop.spacing = 6
         gridTop.distribution = .fillEqually
+        gridTopStack = gridTop
 
         let ramM = makeMetricCard(icon: "memorychip", tint: .systemTeal, title: "RAM", withSparkline: false)
         ramValueLabel = ramM.value; ramSubLabel = ramM.sub; ramBar = ramM.bar
+        ramFullSpark = ramM.fullSpark; ramCard = ramM.card
 
         let tempM = makeMetricCard(icon: "thermometer.medium", tint: .systemOrange, title: "Temp", withSparkline: false)
         tempValueLabel = tempM.value; tempSubLabel = tempM.sub; tempBar = tempM.bar
+        tempFullSpark = tempM.fullSpark; tempCard = tempM.card
 
         let gridMid = NSStackView(views: [ramM.card, tempM.card])
         gridMid.orientation = .horizontal
         gridMid.spacing = 6
         gridMid.distribution = .fillEqually
+        gridMidStack = gridMid
 
         profileCard = makeProfileCard()
         let detailsCard = makeDetailsCard()
@@ -1119,6 +1160,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         footerStatusLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
         footerStatusLabel.textColor = .tertiaryLabelColor
 
+        let settingsBtn = NSButton(title: "", target: self, action: #selector(openSettings))
+        settingsBtn.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")?
+            .withSymbolConfiguration(.init(pointSize: 10.5, weight: .medium))
+        settingsBtn.bezelStyle = .rounded
+        settingsBtn.controlSize = .mini
+        settingsBtn.toolTip = "XeMenuBar settings"
+
         let refreshBtn = NSButton(title: "", target: self, action: #selector(manualRefresh))
         refreshBtn.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Refresh")?
             .withSymbolConfiguration(.init(pointSize: 10.5, weight: .medium))
@@ -1132,6 +1180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         footer.addArrangedSubview(footerStatusLabel)
         footer.addArrangedSubview(NSView())
+        footer.addArrangedSubview(settingsBtn)
         footer.addArrangedSubview(refreshBtn)
         footer.addArrangedSubview(quitBtn)
 
@@ -1187,12 +1236,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Actions
 
     @objc private func togglePopover() {
+        // Right-click (or Ctrl-click) on the status item opens settings.
+        if let event = NSApp.currentEvent,
+           event.type == .rightMouseDown || event.modifierFlags.contains(.control) {
+            openSettings()
+            return
+        }
         guard let button = statusItem.button else { return }
         if popover.isShown { popover.performClose(nil) }
         else {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             refresh(forceDetails: true)
+            lastAutoDismissReset = Date()
+            scheduleAutoDismiss()
         }
+    }
+
+    @objc private func openSettings() {
+        if popover.isShown { popover.performClose(nil) }
+        if settingsController == nil {
+            let controller = SettingsWindowController()
+            controller.onSettingsChanged = { [weak self] newSettings in
+                guard let self else { return }
+                settings = newSettings
+                settings.save()
+                applySettingsToUI()
+                restartTimer()
+                lastStatusKey = ""
+                refresh(forceDetails: true)
+                if popover.isShown { scheduleAutoDismiss() }
+            }
+            controller.onLaunchProfileChanged = { [weak self] applyOnLaunch, preferredKernelId in
+                guard let self else { return }
+                let defaults = UserDefaults.standard
+                defaults.set(applyOnLaunch, forKey: PrefKeys.applyOnLaunch)
+                if let preferredKernelId {
+                    defaults.set(Int(preferredKernelId), forKey: PrefKeys.preferredProfileId)
+                }
+                launchToggle?.state = applyOnLaunch ? .on : .off
+                if slpcActive { updateGucDetailLine(force: true) }
+            }
+            controller.onLoginItemChanged = { [weak self] enabled in
+                SettingsWindowController.setLoginItem(enabled)
+                self?.settingsController?.syncLoginItem(SettingsWindowController.loginItemEnabled())
+            }
+            controller.onClose = { [weak self] in
+                guard let self, !popover.isShown else { return }
+                NSApp.setActivationPolicy(.prohibited)
+            }
+            settingsController = controller
+        }
+        NSApp.setActivationPolicy(.accessory)
+        let defaults = UserDefaults.standard
+        let preferred = defaults.object(forKey: PrefKeys.preferredProfileId) != nil
+            ? Int32(defaults.integer(forKey: PrefKeys.preferredProfileId)) : nil
+        settingsController?.present(
+            settings: settings,
+            applyOnLaunch: defaults.bool(forKey: PrefKeys.applyOnLaunch),
+            preferredKernelId: preferred,
+            loginEnabled: SettingsWindowController.loginItemEnabled()
+        )
+    }
+
+    private func applySettingsToUI() {
+        applyCardVisibility()
+        applyMetricMode()
+        if let launchToggle {
+            launchToggle.state = UserDefaults.standard.bool(forKey: PrefKeys.applyOnLaunch) ? .on : .off
+        }
+    }
+
+    private func applyCardVisibility() {
+        func setCard(_ card: GlassCardView, in stack: NSStackView, visible: Bool) {
+            let present = stack.arrangedSubviews.contains(card)
+            if visible, !present { stack.addArrangedSubview(card) }
+            if !visible, present { stack.removeArrangedSubview(card) }
+        }
+        setCard(cpuCard, in: gridTopStack, visible: settings.showCpuCard)
+        setCard(gpuCard, in: gridTopStack, visible: settings.showGpuCard)
+        setCard(ramCard, in: gridMidStack, visible: settings.showRamCard)
+        setCard(tempCard, in: gridMidStack, visible: settings.showTempCard)
+    }
+
+    private func applyMetricMode() {
+        let mode = settings.metricDisplayMode
+        func apply(bar: MetricBarView, headerSpark: SparklineView?, fullSpark: SparklineView) {
+            bar.isHidden = mode != .percent
+            headerSpark?.isHidden = mode != .percent
+            fullSpark.isHidden = mode == .minimal
+            fullSpark.setHeight(mode == .graph ? 24 : 16)
+        }
+        apply(bar: cpuBar, headerSpark: cpuSpark, fullSpark: cpuFullSpark)
+        apply(bar: gpuBar, headerSpark: gpuSpark, fullSpark: gpuFullSpark)
+        apply(bar: ramBar, headerSpark: nil, fullSpark: ramFullSpark)
+        apply(bar: tempBar, headerSpark: nil, fullSpark: tempFullSpark)
+    }
+
+    private func cachedSlpcRange() -> (min: Int32, max: Int32) {
+        if let cache = slpcRangeCache,
+           Date().timeIntervalSince(cache.at) < 10 {
+            return (cache.min, cache.max)
+        }
+        let lo = readSysctlInt32("debug.g15g70slpc_min_mhz") ?? 350
+        let hi = readSysctlInt32("debug.g15g70slpc_max_mhz") ?? 1250
+        slpcRangeCache = (lo, hi, Date())
+        return (lo, hi)
     }
 
     @objc private func toggleDetails() {
@@ -1347,14 +1495,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             vulkanLabel.stringValue = vulkan.available ? "Vulkan: error" : "Vulkan: none"
         }
 
-        updateGucDetailLine(info.gucState)
+        updateGucDetailLine(info.gucState, force: true)
 
         let mTag = metalOk ? "Metal" : "No Metal"
         let vTag = vkApi != nil ? "VK \(vkApi!)" : "No VK"
         detailsSummaryLabel.stringValue = "\(mTag) · \(vTag) · \(readyCount)/\(chipStates.count) flags"
     }
 
-    private func updateGucDetailLine(_ gucState: String? = nil) {
+    private func updateGucDetailLine(_ gucState: String? = nil, force: Bool = false) {
+        // Two extra sysctl string reads per tick is wasteful; the GuC line
+        // only needs a 15 s cadence unless something forced a refresh.
+        if !force, Date().timeIntervalSince(lastGucDetailUpdate) < 15 { return }
+        lastGucDetailUpdate = Date()
         if let slpc = readSysctlString("debug.g15g70slpc_info") {
             let resets = parseFirstInt(after: "resets ", in: slpc) ?? 0
             let hangs = max(resets - 1, 0)
@@ -1389,9 +1541,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 btn.isActive = (btn.tag == preset.stopIndex)
             }
             if UserDefaults.standard.bool(forKey: PrefKeys.applyOnLaunch) {
-                footerStatusLabel.stringValue = "Auto: \(preset.shortTitle) · 2s"
+                footerStatusLabel.stringValue = "Auto: \(preset.shortTitle) · \(settings.refreshSeconds)s"
             } else {
-                footerStatusLabel.stringValue = "2s refresh"
+                footerStatusLabel.stringValue = "\(settings.refreshSeconds)s refresh"
             }
         } else {
             let pl1 = readSysctlInt32("debug.xepm.pl1_mw") ?? 0
@@ -1399,7 +1551,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             profileSpecLabel.stringValue = "Custom · PL1 \(pl1 / 1000)W · EPP \(epp)"
             profileCard.tintColor = nil
             for btn in presetButtons { btn.isEnabled = true; btn.isActive = false }
-            footerStatusLabel.stringValue = "Custom · 2s"
+            footerStatusLabel.stringValue = "Custom · \(settings.refreshSeconds)s"
         }
     }
 
@@ -1441,6 +1593,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             prevSensor = s
         }
 
+        // RAM is only sampled when the popover shows it or the status
+        // item's configured metric needs it.
+        let statusUsesRam = settings.statusPrimary == .ram || settings.statusSecondary == .ram
+        let ramNow = (showDetails || statusUsesRam) ? readRam() : nil
+
         if let button = statusItem.button {
             let gpuBarText: String
             if liveGtMhz > 0 {
@@ -1452,19 +1609,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 gpuBarText = "—M"
             }
-            button.image = renderStatusBarImage(cpu: lastCpuText, gpuText: gpuBarText)
+            var values = StatusValues()
+            values.cpuText = lastCpuText
+            values.gpuText = gpuBarText
+            values.wattsText = havePower ? String(format: "%.1fW", gtW) : "—W"
+            if let s = sensorSample {
+                values.tempText = "\(s.pkgTempC)°"
+            }
+            if let ram = ramNow {
+                values.ramText = String(format: "%.1fG", ram.usedBytes / 1073741824)
+            }
+            let primaryText = values.text(for: settings.statusPrimary)
+            let secondaryText = settings.statusSecondary.map { values.text(for: $0) } ?? ""
+            let key = "\(settings.statusStyle.rawValue)|\(settings.statusPrimary.rawValue)|\(primaryText)"
+                + "|\(settings.statusSecondary?.rawValue ?? "none")|\(secondaryText)"
+            if key != lastStatusKey {
+                lastStatusKey = key
+                button.image = StatusIconRenderer.render(
+                    style: settings.statusStyle, primary: settings.statusPrimary,
+                    secondary: settings.statusSecondary, values: values)
+            }
         }
 
-        // Always record sparkline history even when popover is closed
+        // Always record sparkline history even when popover is closed;
+        // SparklineView.push skips the redraw while its window is gone.
         let cpuColor: NSColor = lastCpuPct > 85 ? .systemRed : (lastCpuPct > 60 ? .systemOrange : .systemBlue)
         cpuSpark.push(lastCpuPct / 100.0, color: cpuColor)
+        cpuFullSpark.push(lastCpuPct / 100.0, color: cpuColor)
         if sensorSample != nil {
+            let gpuFrac: Double
+            let gpuColor: NSColor
             if liveGtMhz > 0 {
-                gpuSpark.push(Double(liveGtMhz) / 1250.0, color: slpcActive ? .systemCyan : .systemPurple)
+                gpuFrac = Double(liveGtMhz) / 1250.0
+                gpuColor = slpcActive ? .systemCyan : .systemPurple
             } else if slpcActive, havePower {
-                gpuSpark.push(min(gtW / 12.0, 1.0), color: .systemCyan)
+                gpuFrac = min(gtW / 12.0, 1.0)
+                gpuColor = .systemCyan
             } else {
-                gpuSpark.push(0, color: .systemPurple)
+                gpuFrac = 0
+                gpuColor = .systemPurple
+            }
+            gpuSpark.push(gpuFrac, color: gpuColor)
+            gpuFullSpark.push(gpuFrac, color: gpuColor)
+            if let s = sensorSample {
+                let tFrac = s.tjMaxC > 0 ? Double(s.pkgTempC) / Double(s.tjMaxC) : 0
+                let tColor: NSColor = s.pkgTempC >= 90 ? .systemRed : (s.pkgTempC >= 78 ? .systemOrange : .systemGreen)
+                tempFullSpark.push(tFrac, color: tColor)
             }
         }
 
@@ -1477,11 +1667,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cpuBar.setProgress(lastCpuPct / 100.0, color: cpuColor)
 
         // RAM card
-        if let ram = readRam() {
+        if let ram = ramNow {
             let pct = ram.usedBytes / ram.totalBytes
             ramValueLabel.stringValue = String(format: "%.1f / %.0fG", ram.usedBytes / 1073741824, ram.totalBytes / 1073741824)
             ramSubLabel.stringValue = String(format: "%.0f%% used", pct * 100)
-            ramBar.setProgress(pct, color: pct > 0.85 ? .systemOrange : .systemTeal)
+            let ramColor: NSColor = pct > 0.85 ? .systemOrange : .systemTeal
+            ramBar.setProgress(pct, color: ramColor)
+            ramFullSpark.push(pct, color: ramColor)
         } else {
             ramValueLabel.stringValue = "—"
             ramSubLabel.stringValue = "unavailable"
@@ -1498,22 +1690,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 gpuValueLabel.stringValue = "\(liveGtMhz) MHz\(capSuffix)"
                 gpuBar.setProgress(Double(liveGtMhz) / 1250.0, color: slpcActive ? .systemCyan : .systemPurple)
                 if slpcActive {
-                    let sMin = readSysctlInt32("debug.g15g70slpc_min_mhz") ?? 350
-                    let sMax = readSysctlInt32("debug.g15g70slpc_max_mhz") ?? 1250
+                    let range = cachedSlpcRange()
                     gpuSubLabel.stringValue = havePower
-                        ? String(format: "%.1fW · SLPC %d–%d", gtW, sMin, sMax)
-                        : "SLPC \(sMin)–\(sMax) MHz"
+                        ? String(format: "%.1fW · SLPC %d–%d", gtW, range.min, range.max)
+                        : "SLPC \(range.min)–\(range.max) MHz"
                 } else {
                     gpuSubLabel.stringValue = havePower
                         ? String(format: "%.1fW · req %u", gtW, s.gtReqMhz)
                         : "req \(s.gtReqMhz) MHz"
                 }
             } else if slpcActive {
-                let sMin = readSysctlInt32("debug.g15g70slpc_min_mhz") ?? 350
-                let sMax = readSysctlInt32("debug.g15g70slpc_max_mhz") ?? 1250
+                let range = cachedSlpcRange()
                 gpuValueLabel.stringValue = havePower ? String(format: "SLPC %.1fW", gtW) : "SLPC Auto"
                 gpuBar.setProgress(havePower ? min(gtW / 12.0, 1.0) : 0.15, color: .systemCyan)
-                gpuSubLabel.stringValue = "GuC 70 · \(sMin)–\(sMax) MHz"
+                gpuSubLabel.stringValue = "GuC 70 · \(range.min)–\(range.max) MHz"
             } else {
                 gpuValueLabel.stringValue = "Idle\(capSuffix)"
                 gpuBar.setProgress(0, color: .systemPurple)
