@@ -22,7 +22,7 @@ Built with AppKit and Swift (`macOS 13+`, tested on macOS 15.8.3 Sequoia), zero 
 ## Status (2026-12-13)
 
 - Live on the HP 240 G8 (Tahoe 26.7.3) against XePlus + XeGuC: stacked CPU%/GPU MHz in the menu bar, live `RPSTAT1` MHz readout, `debug.xepm.sensors` telemetry, and SLPC frequency sync.
-- **Performance is the persisted default profile** (saved `preferredProfileId`, applied at launch via `debug.xepm.profile`): measured ~+8% combined CPU+GPU throughput vs GPU Focus on this machine. Performance/GpuFocus sustain PL1 at the raised 35 W ceiling in current XePlus (see table below).
+- **Performance is the persisted default profile** (saved `preferredProfileId`, applied at launch via `debug.xepm.profile`): measured ~+8% combined CPU+GPU throughput vs GPU Focus on this machine. Performance/GpuFocus cap sustained PL1 at package TDP (28 W on this i3-1115G4; 35 W is the PL2 burst) in current XePlus (see table below).
 
 ## Power Profiles
 
@@ -30,8 +30,8 @@ Built with AppKit and Swift (`macOS 13+`, tested on macOS 15.8.3 Sequoia), zero 
 | --- | :---: | :---: | :---: | :---: | :---: | --- |
 | **Quiet** | `2` | `15 W` | `750 MHz` | `16` / `12` | `192` | Cool & low fan noise |
 | **Balanced** | `0` | TDP (`28 W`) | Stock `RP0` | `4` / `28` | Stock (`-1`) | Safe boot default |
-| **GPU Focus** | `3` | `35 W` (raised ceiling) | Stock `RP0` | `2` / `31` | `160` | Prioritizes iGPU under shared TDP |
-| **Performance** | `1` | `35 W` (raised ceiling) | Stock `RP0` | `8` / `28` | `64` | Full CPU + GPU boost (persisted default) |
+| **GPU Focus** | `3` | TDP (`28 W`) | Stock `RP0` | `2` / `31` | `160` | Prioritizes iGPU under shared TDP |
+| **Performance** | `1` | TDP (`28 W`) | Stock `RP0` | `8` / `28` | `64` | Full CPU + GPU boost (persisted default) |
 | **Custom** | `-1` | User `sysctl` | User `sysctl` | User `sysctl` | User `sysctl` | Shown when tuned manually via Terminal |
 
 ## Requirements
