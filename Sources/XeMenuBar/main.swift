@@ -51,6 +51,66 @@ func decodeSensor(_ data: Data) -> SensorSample {
     return s
 }
 
+// MARK: - TGLPowerSample (RC6 ticks + timestamp from the Tiger Lake framebuffer)
+
+struct GpuPowerSample {
+    var valid = false
+    var timestampNs: UInt64 = 0
+    var rpstat1: UInt32 = 0
+    var rc6Ticks: UInt32 = 0
+    var reads: UInt64 = 0
+}
+
+/// Reads the read-only TGLPowerSample property XePlus publishes on
+/// AppleIntelFramebufferController. The RC6 counter advances at 1280 ns/tick
+/// (Linux i915 GEN6_RC6 semantics); the delta between two samples gives the
+/// intel_gpu_top-style idle/busy split without any MMIO or forcewake in user space.
+final class GpuPowerReader {
+    private var service: io_service_t = IO_OBJECT_NULL
+
+    deinit {
+        if service != IO_OBJECT_NULL { IOObjectRelease(service) }
+    }
+
+    func read() -> GpuPowerSample? {
+        if service == IO_OBJECT_NULL {
+            var iter: io_iterator_t = IO_OBJECT_NULL
+            guard IOServiceGetMatchingServices(kIOMainPortDefault,
+                                               IOServiceMatching("AppleIntelFramebufferController"),
+                                               &iter) == KERN_SUCCESS else { return nil }
+            defer { IOObjectRelease(iter) }
+            while true {
+                let entry = IOIteratorNext(iter)
+                if entry == IO_OBJECT_NULL { break }
+                if let ref = IORegistryEntryCreateCFProperty(entry, "TGLPowerSample" as CFString,
+                                                             kCFAllocatorDefault, 0) {
+                    ref.release()
+                    service = entry
+                    break
+                }
+                IOObjectRelease(entry)
+            }
+        }
+        guard service != IO_OBJECT_NULL,
+              let unmanaged = IORegistryEntryCreateCFProperty(service, "TGLPowerSample" as CFString,
+                                                              kCFAllocatorDefault, 0) else { return nil }
+        let cf = unmanaged.takeRetainedValue()
+        guard CFGetTypeID(cf) == CFDataGetTypeID(), let data = cf as? Data, data.count >= 128 else {
+            return nil
+        }
+        let q: [UInt64] = data.withUnsafeBytes { raw in
+            (0..<16).map { raw.loadUnaligned(fromByteOffset: $0 * 8, as: UInt64.self) }
+        }
+        var sample = GpuPowerSample()
+        sample.valid = q[1] != 0
+        sample.timestampNs = q[2]
+        sample.rpstat1 = UInt32(truncatingIfNeeded: q[3])
+        sample.rc6Ticks = UInt32(truncatingIfNeeded: q[4])
+        sample.reads = q[11]
+        return sample
+    }
+}
+
 // MARK: - CPU / RAM from Mach
 
 struct CpuTicks { var idle: UInt64 = 0; var total: UInt64 = 0 }
@@ -693,6 +753,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var gpuBar: MetricBarView!
     private var gpuSpark: SparklineView!
 
+    // GPU TOP (intel_gpu_top-style RC6 / busy / frequency / power card)
+    private var gpuTopCard: GlassCardView!
+    private var gpuTopBusyLabel: NSTextField!
+    private var gpuTopRc6Label: NSTextField!
+    private var gpuTopBar: MetricBarView!
+    private var gpuTopSpark: SparklineView!
+    private var gpuTopFullSpark: SparklineView!
+    private var gpuTopFreqValue: NSTextField!
+    private var gpuTopFreqSub: NSTextField!
+    private var gpuTopPowerValue: NSTextField!
+    private var gpuTopPowerSub: NSTextField!
+    private var gpuTopRangeValue: NSTextField!
+    private var gpuTopRangeSub: NSTextField!
+
     private var ramValueLabel: NSTextField!
     private var ramSubLabel: NSTextField!
     private var ramBar: MetricBarView!
@@ -738,6 +812,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var lastCpuPct = 0.0
     private var lastCpuCalc = Date.distantPast
     private let vulkan = VulkanProbe()
+    private let gpuPowerReader = GpuPowerReader()
+    private var prevGpuPower: GpuPowerSample?
+    private var gpuBusyPct: Double?
+    private var gpuRc6Pct: Double?
     private let metalDevice = MTLCreateSystemDefaultDevice()
     private static var cachedXePlusVersion: String?
     private var cachedStaticLoaded = false
@@ -937,6 +1015,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             fullSpark.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
         return (card, valueLbl, subLbl, bar, spark, fullSpark)
+    }
+
+    private func makeGpuTopColumn(title: String) -> (stack: NSStackView, value: NSTextField, sub: NSTextField) {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 1
+        let titleLbl = NSTextField(labelWithString: title)
+        titleLbl.font = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
+        titleLbl.textColor = .tertiaryLabelColor
+        let value = NSTextField(labelWithString: "—")
+        value.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        value.textColor = .labelColor
+        value.lineBreakMode = .byTruncatingTail
+        let sub = NSTextField(labelWithString: "—")
+        sub.font = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .regular)
+        sub.textColor = .secondaryLabelColor
+        sub.lineBreakMode = .byTruncatingTail
+        stack.addArrangedSubview(titleLbl)
+        stack.addArrangedSubview(value)
+        stack.addArrangedSubview(sub)
+        return (stack, value, sub)
+    }
+
+    private func makeGpuTopCard() -> GlassCardView {
+        let card = GlassCardView(cornerRadius: 11)
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let topRow = NSStackView()
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+        topRow.spacing = 4
+        let iconView = NSImageView()
+        if let img = NSImage(systemSymbolName: "speedometer", accessibilityDescription: nil) {
+            iconView.image = img
+            iconView.contentTintColor = .systemCyan
+            iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        }
+        let titleLbl = NSTextField(labelWithString: "GPU TOP")
+        titleLbl.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        titleLbl.textColor = .secondaryLabelColor
+        gpuTopSpark = SparklineView(height: 14, fixedWidth: true)
+        topRow.addArrangedSubview(iconView)
+        topRow.addArrangedSubview(titleLbl)
+        topRow.addArrangedSubview(NSView())
+        topRow.addArrangedSubview(gpuTopSpark)
+
+        let valueRow = NSStackView()
+        valueRow.orientation = .horizontal
+        valueRow.alignment = .firstBaseline
+        valueRow.spacing = 4
+        gpuTopBusyLabel = NSTextField(labelWithString: "—% busy")
+        gpuTopBusyLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .bold)
+        gpuTopBusyLabel.textColor = .labelColor
+        gpuTopBusyLabel.lineBreakMode = .byTruncatingTail
+        gpuTopRc6Label = NSTextField(labelWithString: "RC6 —")
+        gpuTopRc6Label.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        gpuTopRc6Label.textColor = .secondaryLabelColor
+        gpuTopRc6Label.alignment = .right
+        valueRow.addArrangedSubview(gpuTopBusyLabel)
+        valueRow.addArrangedSubview(NSView())
+        valueRow.addArrangedSubview(gpuTopRc6Label)
+
+        gpuTopBar = MetricBarView(frame: .zero)
+        gpuTopFullSpark = SparklineView(height: 16, fixedWidth: false)
+
+        let statsRow = NSStackView()
+        statsRow.orientation = .horizontal
+        statsRow.spacing = 6
+        statsRow.distribution = .fillEqually
+        let freq = makeGpuTopColumn(title: "FREQ")
+        let power = makeGpuTopColumn(title: "POWER")
+        let range = makeGpuTopColumn(title: "RANGE")
+        gpuTopFreqValue = freq.value; gpuTopFreqSub = freq.sub
+        gpuTopPowerValue = power.value; gpuTopPowerSub = power.sub
+        gpuTopRangeValue = range.value; gpuTopRangeSub = range.sub
+        statsRow.addArrangedSubview(freq.stack)
+        statsRow.addArrangedSubview(power.stack)
+        statsRow.addArrangedSubview(range.stack)
+
+        stack.addArrangedSubview(topRow)
+        stack.addArrangedSubview(valueRow)
+        stack.addArrangedSubview(gpuTopBar)
+        stack.addArrangedSubview(gpuTopFullSpark)
+        stack.addArrangedSubview(statsRow)
+
+        card.bodyView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: card.bodyView.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: card.bodyView.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: card.bodyView.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: card.bodyView.bottomAnchor, constant: -6),
+            topRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            valueRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            gpuTopBar.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            gpuTopFullSpark.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            statsRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+        return card
     }
 
     private func makeProfileCard() -> GlassCardView {
@@ -1157,6 +1338,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         gpuValueLabel = gpuM.value; gpuSubLabel = gpuM.sub; gpuBar = gpuM.bar; gpuSpark = gpuM.spark
         gpuFullSpark = gpuM.fullSpark; gpuCard = gpuM.card
 
+        gpuTopCard = makeGpuTopCard()
+
         let gridTop = NSStackView(views: [cpuM.card, gpuM.card])
         gridTop.orientation = .horizontal
         gridTop.spacing = 6
@@ -1216,6 +1399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         root.addArrangedSubview(header)
         root.addArrangedSubview(gridTop)
+        root.addArrangedSubview(gpuTopCard)
         root.addArrangedSubview(gridMid)
         root.addArrangedSubview(profileCard)
         root.addArrangedSubview(detailsCard)
@@ -1225,6 +1409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             root.widthAnchor.constraint(equalToConstant: rootW),
             header.widthAnchor.constraint(equalToConstant: contentW),
             gridTop.widthAnchor.constraint(equalToConstant: contentW),
+            gpuTopCard.widthAnchor.constraint(equalToConstant: contentW),
             gridMid.widthAnchor.constraint(equalToConstant: contentW),
             profileCard.widthAnchor.constraint(equalToConstant: contentW),
             detailsCard.widthAnchor.constraint(equalToConstant: contentW),
@@ -1352,6 +1537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         setCard(gpuCard, in: gridTopStack, visible: settings.showGpuCard)
         setCard(ramCard, in: gridMidStack, visible: settings.showRamCard)
         setCard(tempCard, in: gridMidStack, visible: settings.showTempCard)
+        gpuTopCard.isHidden = !settings.showGpuTopCard
     }
 
     private func applyMetricMode() {
@@ -1366,6 +1552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         apply(bar: gpuBar, headerSpark: gpuSpark, fullSpark: gpuFullSpark)
         apply(bar: ramBar, headerSpark: nil, fullSpark: ramFullSpark)
         apply(bar: tempBar, headerSpark: nil, fullSpark: tempFullSpark)
+        apply(bar: gpuTopBar, headerSpark: gpuTopSpark, fullSpark: gpuTopFullSpark)
     }
 
     private func cachedSlpcRange() -> (min: Int32, max: Int32) {
@@ -1652,6 +1839,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             prevSensor = s
         }
 
+        // RC6/busy split comes from TGLPowerSample when the popover (GPU TOP
+        // card) or a menu-bar busy/RC6 metric needs it.
+        let statusUsesBusy = settings.statusPrimary == .gpuBusy || settings.statusPrimary == .rc6
+            || settings.statusSecondary == .gpuBusy || settings.statusSecondary == .rc6
+        if showDetails || statusUsesBusy {
+            if let sample = gpuPowerReader.read() {
+                if sample.valid, let prev = prevGpuPower, prev.valid,
+                   sample.timestampNs > prev.timestampNs {
+                    let dt = Double(sample.timestampNs - prev.timestampNs)
+                    let dticks = UInt32(sample.rc6Ticks &- prev.rc6Ticks)
+                    let idle = min(max(Double(dticks) * 1280.0 / dt * 100.0, 0.0), 100.0)
+                    gpuRc6Pct = idle
+                    gpuBusyPct = 100.0 - idle
+                }
+                if sample.valid {
+                    prevGpuPower = sample
+                } else {
+                    prevGpuPower = nil
+                    gpuRc6Pct = nil
+                    gpuBusyPct = nil
+                }
+            } else {
+                prevGpuPower = nil
+                gpuRc6Pct = nil
+                gpuBusyPct = nil
+            }
+        }
+
         // RAM is only sampled when the popover shows it or the status
         // item's configured metric needs it.
         let statusUsesRam = settings.statusPrimary == .ram || settings.statusSecondary == .ram
@@ -1671,6 +1886,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             var values = StatusValues()
             values.cpuText = lastCpuText
             values.gpuText = gpuBarText
+            values.gpuBusyText = gpuBusyPct.map { String(format: "%.0f%%", $0) } ?? "—%"
+            values.rc6Text = gpuRc6Pct.map { String(format: "%.0f%%", $0) } ?? "—%"
             values.wattsText = havePower ? String(format: "%.1fW", gtW) : "—W"
             if let s = sensorSample {
                 values.tempText = "\(s.pkgTempC)°"
@@ -1710,6 +1927,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             gpuSpark.push(gpuFrac, color: gpuColor)
             gpuFullSpark.push(gpuFrac, color: gpuColor)
+            if let busy = gpuBusyPct {
+                let bFrac = busy / 100.0
+                let bColor: NSColor = busy > 85 ? .systemRed : (busy > 60 ? .systemOrange : .systemCyan)
+                gpuTopSpark.push(bFrac, color: bColor)
+                gpuTopFullSpark.push(bFrac, color: bColor)
+            }
             if let s = sensorSample {
                 let tFrac = s.tjMaxC > 0 ? Double(s.pkgTempC) / Double(s.tjMaxC) : 0
                 let tColor: NSColor = s.pkgTempC >= 90 ? .systemRed : (s.pkgTempC >= 78 ? .systemOrange : .systemGreen)
@@ -1785,6 +2008,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             tempSubLabel.stringValue = "no sensors"
             tempBar.setProgress(0, color: .systemGreen)
         }
+
+        // GPU TOP card (intel_gpu_top-style busy / RC6 / frequency / power)
+        if let busy = gpuBusyPct, let rc6 = gpuRc6Pct {
+            gpuTopBusyLabel.stringValue = String(format: "%.0f%% busy", busy)
+            gpuTopRc6Label.stringValue = String(format: "RC6 %.0f%%", rc6)
+            let bColor: NSColor = busy > 85 ? .systemRed : (busy > 60 ? .systemOrange : .systemCyan)
+            gpuTopBar.setProgress(busy / 100.0, color: bColor)
+        } else {
+            gpuTopBusyLabel.stringValue = "—% busy"
+            gpuTopRc6Label.stringValue = "RC6 —"
+            gpuTopBar.setProgress(0, color: .systemCyan)
+        }
+        let range = cachedSlpcRange()
+        gpuTopFreqValue.stringValue = liveGtMhz > 0 ? "\(liveGtMhz) MHz" : "— MHz"
+        let reqMhz = Int(sensorSample?.gtReqMhz ?? 0)
+        if reqMhz > 0 {
+            gpuTopFreqSub.stringValue = "req \(reqMhz) MHz"
+        } else if slpcActive {
+            gpuTopFreqSub.stringValue = "SLPC active"
+        } else {
+            gpuTopFreqSub.stringValue = "req —"
+        }
+        gpuTopPowerValue.stringValue = havePower ? String(format: "%.1f W", gtW) : "— W"
+        gpuTopPowerSub.stringValue = havePower ? String(format: "Pkg %.1f W", pkgW) : "Pkg —"
+        gpuTopRangeValue.stringValue = "\(range.min)–\(range.max)"
+        gpuTopRangeSub.stringValue = slpcActive ? "MHz · SLPC" : "MHz · HostRPS"
 
         if slpcActive { updateGucDetailLine() }
         syncProfileRow()

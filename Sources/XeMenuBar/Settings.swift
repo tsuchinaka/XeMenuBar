@@ -23,6 +23,8 @@ enum StatusStyle: String, CaseIterable {
 enum StatusMetric: String, CaseIterable {
     case cpu
     case gpu
+    case gpuBusy
+    case rc6
     case watts
     case temp
     case ram
@@ -31,6 +33,8 @@ enum StatusMetric: String, CaseIterable {
         switch self {
         case .cpu: return "CPU %"
         case .gpu: return "GPU MHz"
+        case .gpuBusy: return "GPU busy %"
+        case .rc6: return "GPU RC6 idle %"
         case .watts: return "GPU W"
         case .temp: return "Package °C"
         case .ram: return "RAM used"
@@ -41,6 +45,8 @@ enum StatusMetric: String, CaseIterable {
         switch self {
         case .cpu: return "cpu"
         case .gpu: return "display"
+        case .gpuBusy: return "speedometer"
+        case .rc6: return "moon.fill"
         case .watts: return "bolt.fill"
         case .temp: return "thermometer.medium"
         case .ram: return "memorychip"
@@ -69,6 +75,7 @@ struct AppSettings {
 
     var showCpuCard = true
     var showGpuCard = true
+    var showGpuTopCard = true
     var showRamCard = true
     var showTempCard = true
 
@@ -82,6 +89,7 @@ struct AppSettings {
         static let statusSecondary = "XeMenuBarSettings.StatusSecondary"
         static let showCpuCard = "XeMenuBarSettings.ShowCpuCard"
         static let showGpuCard = "XeMenuBarSettings.ShowGpuCard"
+        static let showGpuTopCard = "XeMenuBarSettings.ShowGpuTopCard"
         static let showRamCard = "XeMenuBarSettings.ShowRamCard"
         static let showTempCard = "XeMenuBarSettings.ShowTempCard"
         static let metricDisplayMode = "XeMenuBarSettings.MetricDisplayMode"
@@ -105,6 +113,7 @@ struct AppSettings {
         }
         s.showCpuCard = cardDefault(Keys.showCpuCard)
         s.showGpuCard = cardDefault(Keys.showGpuCard)
+        s.showGpuTopCard = cardDefault(Keys.showGpuTopCard)
         s.showRamCard = cardDefault(Keys.showRamCard)
         s.showTempCard = cardDefault(Keys.showTempCard)
         if let raw = defaults.string(forKey: Keys.metricDisplayMode), let v = MetricDisplayMode(rawValue: raw) {
@@ -126,6 +135,7 @@ struct AppSettings {
         defaults.set(s.statusSecondary?.rawValue ?? "none", forKey: Keys.statusSecondary)
         defaults.set(s.showCpuCard, forKey: Keys.showCpuCard)
         defaults.set(s.showGpuCard, forKey: Keys.showGpuCard)
+        defaults.set(s.showGpuTopCard, forKey: Keys.showGpuTopCard)
         defaults.set(s.showRamCard, forKey: Keys.showRamCard)
         defaults.set(s.showTempCard, forKey: Keys.showTempCard)
         defaults.set(s.metricDisplayMode.rawValue, forKey: Keys.metricDisplayMode)
@@ -135,7 +145,7 @@ struct AppSettings {
 
     /// The popover must always keep at least one telemetry card.
     private mutating func normalizeCards() {
-        if !showCpuCard, !showGpuCard, !showRamCard, !showTempCard {
+        if !showCpuCard, !showGpuCard, !showGpuTopCard, !showRamCard, !showTempCard {
             showCpuCard = true
         }
     }

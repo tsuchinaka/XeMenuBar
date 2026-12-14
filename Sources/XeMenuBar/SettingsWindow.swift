@@ -17,6 +17,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let secondaryPopup = NSPopUpButton()
     private let cpuCardBox = NSButton(checkboxWithTitle: "CPU card", target: nil, action: nil)
     private let gpuCardBox = NSButton(checkboxWithTitle: "GPU card", target: nil, action: nil)
+    private let gpuTopCardBox = NSButton(checkboxWithTitle: "GPU TOP card", target: nil, action: nil)
     private let ramCardBox = NSButton(checkboxWithTitle: "RAM card", target: nil, action: nil)
     private let tempCardBox = NSButton(checkboxWithTitle: "Temp card", target: nil, action: nil)
     private let displayModePopup = NSPopUpButton()
@@ -57,7 +58,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         autoDismissPopup.addItems(withTitles: dismissChoices.map { $0 == 0 ? "Off" : "\($0) seconds" })
         preferredPopup.addItems(withTitles: kPowerPresets.map(\.fullTitle))
 
-        for box in [cpuCardBox, gpuCardBox, ramCardBox, tempCardBox, applyOnLaunchBox, loginItemBox] {
+        for box in [cpuCardBox, gpuCardBox, gpuTopCardBox, ramCardBox, tempCardBox, applyOnLaunchBox, loginItemBox] {
             box.target = self
             box.action = #selector(controlChanged(_:))
             box.font = NSFont.systemFont(ofSize: 12)
@@ -157,10 +158,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         stack.alignment = .leading
         stack.spacing = 12
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
-        addNote("Telemetry cards (at least one stays on):", to: stack)
-        let boxes = NSStackView(views: [cpuCardBox, gpuCardBox, ramCardBox, tempCardBox])
+        addNote("Telemetry cards (at least one stays on). GPU TOP shows an intel_gpu_top-style busy / RC6 / frequency / power summary:", to: stack)
+        let boxes = NSStackView(views: [cpuCardBox, gpuCardBox, gpuTopCardBox, ramCardBox, tempCardBox])
         boxes.orientation = .horizontal
-        boxes.spacing = 16
+        boxes.spacing = 12
         stack.addArrangedSubview(boxes)
         // After addArrangedSubview: activating a two-view constraint before
         // the views share a hierarchy throws in AutoLayout.
@@ -199,6 +200,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         cpuCardBox.state = settings.showCpuCard ? .on : .off
         gpuCardBox.state = settings.showGpuCard ? .on : .off
+        gpuTopCardBox.state = settings.showGpuTopCard ? .on : .off
         ramCardBox.state = settings.showRamCard ? .on : .off
         tempCardBox.state = settings.showTempCard ? .on : .off
         displayModePopup.selectItem(at: MetricDisplayMode.allCases.firstIndex(of: settings.metricDisplayMode) ?? 0)
@@ -262,6 +264,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         s.showCpuCard = cpuCardBox.state == .on
         s.showGpuCard = gpuCardBox.state == .on
+        s.showGpuTopCard = gpuTopCardBox.state == .on
         s.showRamCard = ramCardBox.state == .on
         s.showTempCard = tempCardBox.state == .on
         let modeIdx = displayModePopup.indexOfSelectedItem

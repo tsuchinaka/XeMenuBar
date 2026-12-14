@@ -7,6 +7,8 @@ import Cocoa
 struct StatusValues {
     var cpuText = "—%"
     var gpuText = "—M"
+    var gpuBusyText = "—%"
+    var rc6Text = "—%"
     var wattsText = "—W"
     var tempText = "—°"
     var ramText = "—G"
@@ -15,6 +17,8 @@ struct StatusValues {
         switch metric {
         case .cpu: return cpuText
         case .gpu: return gpuText
+        case .gpuBusy: return gpuBusyText
+        case .rc6: return rc6Text
         case .watts: return wattsText
         case .temp: return tempText
         case .ram: return ramText
