@@ -1,4 +1,4 @@
-// Settings window: three tabs (Menu Bar / Popover / Profiles).
+// Settings window: three tabs (Menu Bar / Popover / General).
 // Every control writes through immediately via callbacks; the AppDelegate
 // owns persistence and re-applies the live UI.
 import Cocoa
@@ -7,7 +7,6 @@ import ServiceManagement
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     var onSettingsChanged: ((AppSettings) -> Void)?
-    var onLaunchProfileChanged: ((_ applyOnLaunch: Bool, _ preferredKernelId: Int32?) -> Void)?
     var onLoginItemChanged: ((Bool) -> Void)?
     var onClose: (() -> Void)?
 
@@ -23,8 +22,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let displayModePopup = NSPopUpButton()
     private let refreshPopup = NSPopUpButton()
     private let autoDismissPopup = NSPopUpButton()
-    private let applyOnLaunchBox = NSButton(checkboxWithTitle: "Apply power profile on launch", target: nil, action: nil)
-    private let preferredPopup = NSPopUpButton()
     private let loginItemBox = NSButton(checkboxWithTitle: "Open at login", target: nil, action: nil)
 
     private let refreshChoices = [1, 2, 4]
@@ -44,7 +41,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.delegate = self
 
         for popup in [stylePopup, primaryPopup, secondaryPopup, displayModePopup,
-                      refreshPopup, autoDismissPopup, preferredPopup] {
+                      refreshPopup, autoDismissPopup] {
             popup.target = self
             popup.action = #selector(controlChanged(_:))
             popup.controlSize = .regular
@@ -56,9 +53,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         displayModePopup.addItems(withTitles: MetricDisplayMode.allCases.map(\.title))
         refreshPopup.addItems(withTitles: refreshChoices.map { "\($0) second\($0 == 1 ? "" : "s")" })
         autoDismissPopup.addItems(withTitles: dismissChoices.map { $0 == 0 ? "Off" : "\($0) seconds" })
-        preferredPopup.addItems(withTitles: kPowerPresets.map(\.fullTitle))
 
-        for box in [cpuCardBox, gpuCardBox, gpuTopCardBox, ramCardBox, tempCardBox, applyOnLaunchBox, loginItemBox] {
+        for box in [cpuCardBox, gpuCardBox, gpuTopCardBox, ramCardBox, tempCardBox, loginItemBox] {
             box.target = self
             box.action = #selector(controlChanged(_:))
             box.font = NSFont.systemFont(ofSize: 12)
@@ -68,7 +64,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         tabs.translatesAutoresizingMaskIntoConstraints = false
         tabs.addTabViewItem(tabItem("Menu Bar", view: makeMenuBarTab()))
         tabs.addTabViewItem(tabItem("Popover", view: makePopoverTab()))
-        tabs.addTabViewItem(tabItem("Profiles", view: makeProfilesTab()))
+        tabs.addTabViewItem(tabItem("General", view: makeGeneralTab()))
 
         guard let content = window.contentView else { return }
         content.addSubview(tabs)
@@ -81,9 +77,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.center()
     }
 
-    func present(settings: AppSettings, applyOnLaunch: Bool, preferredKernelId: Int32?, loginEnabled: Bool) {
-        syncControls(settings: settings, applyOnLaunch: applyOnLaunch,
-                     preferredKernelId: preferredKernelId, loginEnabled: loginEnabled)
+    func present(settings: AppSettings, loginEnabled: Bool) {
+        syncControls(settings: settings, loginEnabled: loginEnabled)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -173,23 +168,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         return stack
     }
 
-    private func makeProfilesTab() -> NSView {
+    private func makeGeneralTab() -> NSView {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
-        stack.addArrangedSubview(applyOnLaunchBox)
-        addRow("Preferred profile", preferredPopup, to: stack)
         stack.addArrangedSubview(loginItemBox)
-        addNote("Apply-on-launch writes the preferred profile (and its SLPC range) to the kernel sysctls at startup. The popover presets still switch profiles live at any time.", to: stack)
+        addNote("GPU frequency scales on demand between hardware RPn and RP0 (SLPC / HostRPS, RC6 gated at idle). XeMenuBar does not apply fixed Quiet, Balanced, or Performance profiles.", to: stack)
         return stack
     }
 
     // MARK: - Sync / readback
 
-    private func syncControls(settings: AppSettings, applyOnLaunch: Bool,
-                              preferredKernelId: Int32?, loginEnabled: Bool) {
+    private func syncControls(settings: AppSettings, loginEnabled: Bool) {
         stylePopup.selectItem(at: StatusStyle.allCases.firstIndex(of: settings.statusStyle) ?? 0)
         primaryPopup.selectItem(at: StatusMetric.allCases.firstIndex(of: settings.statusPrimary) ?? 0)
         if let secondary = settings.statusSecondary,
@@ -206,10 +198,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         displayModePopup.selectItem(at: MetricDisplayMode.allCases.firstIndex(of: settings.metricDisplayMode) ?? 0)
         refreshPopup.selectItem(at: refreshChoices.firstIndex(of: settings.refreshSeconds) ?? 1)
         autoDismissPopup.selectItem(at: dismissChoices.firstIndex(of: settings.autoDismissSeconds) ?? 0)
-        applyOnLaunchBox.state = applyOnLaunch ? .on : .off
-        if let preferredKernelId, let preset = presetForKernelId(preferredKernelId) {
-            preferredPopup.selectItem(at: preset.stopIndex)
-        }
         loginItemBox.state = loginEnabled ? .on : .off
         secondaryPopup.isEnabled = settings.statusStyle == .stacked
             || settings.statusStyle == .textOnly || settings.statusStyle == .iconsOnly
@@ -231,13 +219,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     @objc private func controlChanged(_ sender: AnyObject) {
         if sender === loginItemBox {
             onLoginItemChanged?(loginItemBox.state == .on)
-            return
-        }
-        if sender === applyOnLaunchBox || sender === preferredPopup {
-            let idx = preferredPopup.indexOfSelectedItem
-            let kernelId: Int32? = (idx >= 0 && idx < kPowerPresets.count)
-                ? kPowerPresets[idx].kernelId : nil
-            onLaunchProfileChanged?(applyOnLaunchBox.state == .on, kernelId)
             return
         }
         let s = currentSettings()

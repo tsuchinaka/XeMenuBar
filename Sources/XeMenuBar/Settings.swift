@@ -1,7 +1,7 @@
 // Persisted XeMenuBar preferences. Everything the settings window edits
-// lives here so the menu-bar renderer, popover cards and the  timer all
-// read one struct. Existing keys (apply-on-launch, preferred profile,
-// details expanded) deliberately keep their historic names in AppDelegate.
+// lives here so the menu-bar renderer, popover cards and the timer all
+// read one struct. Historic apply-on-launch/profile keys are ignored; GPU
+// scaling is on-demand and has no preset profiles.
 import Foundation
 
 enum StatusStyle: String, CaseIterable {

@@ -1,7 +1,7 @@
-// XeMenuBar: compact Liquid Glass menu-bar monitor & live profile switcher for XePlus.
-// CPU/RAM from Mach, GPU watts/clock/thermals from debug.xepm.sensors, live profile
-// switching via debug.xepm.profile (non-root CTLFLAG_ANYBODY with admin fallback),
-// XePlus/XeGuC status from IORegistry & sysctl, Metal & Vulkan probes.
+// XeMenuBar: compact Liquid Glass menu-bar monitor for XePlus.
+// CPU/RAM from Mach, GPU watts/clock/thermals from debug.xepm.sensors, RC6/busy from
+// XePlus TGLPowerSample, on-demand GPU scaling (SLPC RPn–RP0 / RC6, no fixed preset
+// profiles), XePlus/XeGuC status from IORegistry & sysctl, Metal & Vulkan probes.
 import Cocoa
 import IOKit
 import Metal
@@ -301,49 +301,6 @@ func writeSysctlInt32(_ name: String, _ value: Int32) -> Int32 {
     return errno
 }
 
-func applyProfileWithAdminFallback(_ profileId: Int32) -> Bool {
-    let cmd = "/usr/sbin/sysctl -w debug.xepm.profile=\(profileId)"
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-    process.arguments = ["-e", "do shell script \"\(cmd)\" with administrator privileges"]
-    process.standardOutput = Pipe()
-    process.standardError = Pipe()
-    guard (try? process.run()) != nil else { return false }
-    process.waitUntilExit()
-    return process.terminationStatus == 0
-}
-
-// Ordered left-to-right from lowest power/noise to highest performance.
-struct PowerPreset {
-    let stopIndex: Int
-    let kernelId: Int32
-    let shortTitle: String
-    let fullTitle: String
-    let summary: String
-    let tint: NSColor
-    let slpcMinMhz: Int32
-    let slpcMaxMhz: Int32
-}
-
-let kPowerPresets: [PowerPreset] = [
-    PowerPreset(stopIndex: 0, kernelId: 2, shortTitle: "Quiet", fullTitle: "Quiet",
-                summary: "15W · 100–750 MHz · EPP 192", tint: .systemTeal,
-                slpcMinMhz: 100, slpcMaxMhz: 750),
-    PowerPreset(stopIndex: 1, kernelId: 0, shortTitle: "Balanced", fullTitle: "Balanced",
-                summary: "28W · 350–1250 MHz · Balanced", tint: .systemBlue,
-                slpcMinMhz: 350, slpcMaxMhz: 1250),
-    PowerPreset(stopIndex: 2, kernelId: 3, shortTitle: "GPU", fullTitle: "GPU Focus",
-                summary: "28W · 800–1250 MHz · iGPU Prio", tint: .systemPurple,
-                slpcMinMhz: 800, slpcMaxMhz: 1250),
-    PowerPreset(stopIndex: 3, kernelId: 1, shortTitle: "Perf", fullTitle: "Performance",
-                summary: "28W · 650–1250 MHz · EPP 64", tint: .systemOrange,
-                slpcMinMhz: 650, slpcMaxMhz: 1250),
-]
-
-func presetForKernelId(_ id: Int32) -> PowerPreset? {
-    kPowerPresets.first(where: { $0.kernelId == id })
-}
-
 // MARK: - Vulkan probe (enumerate only, no instance creation)
 
 final class VulkanProbe {
@@ -615,47 +572,6 @@ final class SparklineView: NSView {
     }
 }
 
-final class PresetPillButton: NSButton {
-    var activeTint: NSColor = .systemBlue
-    var isActive: Bool = false { didSet { needsDisplay = true; updateLayer() } }
-    override var wantsUpdateLayer: Bool { true }
-
-    init(title: String, tag: Int, tint: NSColor, target: AnyObject, action: Selector) {
-        self.activeTint = tint
-        super.init(frame: .zero)
-        self.title = title
-        self.tag = tag
-        self.target = target
-        self.action = action
-        isBordered = false
-        wantsLayer = true
-        layer?.cornerRadius = 7
-        layer?.borderWidth = 0.5
-        font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-        alignment = .center
-        translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: 23).isActive = true
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func updateLayer() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            if isActive {
-                layer?.backgroundColor = activeTint.withAlphaComponent(0.24).cgColor
-                layer?.borderColor = activeTint.withAlphaComponent(0.50).cgColor
-                contentTintColor = activeTint
-                font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-            } else {
-                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
-                layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
-                contentTintColor = .secondaryLabelColor
-                font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-            }
-        }
-    }
-}
-
 final class FlagChipView: NSView {
     private let dotLayer = CALayer()
     private let textLabel = NSTextField(labelWithString: "")
@@ -719,8 +635,6 @@ final class FlagChipView: NSView {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private enum PrefKeys {
-        static let applyOnLaunch = "XeMenuBarApplyProfileOnLaunch"
-        static let preferredProfileId = "XeMenuBarPreferredProfileId"
         static let detailsExpanded = "XeMenuBarDetailsExpanded"
     }
 
@@ -787,12 +701,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var gridTopStack: NSStackView!
     private var gridMidStack: NSStackView!
 
-    // Profile
-    private var profileCard: GlassCardView!
-    private var profileSpecLabel: NSTextField!
-    private var presetButtons: [PresetPillButton] = []
-    private var launchToggle: NSButton!
-    private var profileStatusLabel: NSTextField!
+    // On-demand GPU scaling card (no preset profiles)
+    private var scalingCard: GlassCardView!
+    private var scalingRangeLabel: NSTextField!
+    private var scalingSubLabel: NSTextField!
 
     // Collapsible details
     private var detailsToggleBtn: NSButton!
@@ -819,7 +731,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let metalDevice = MTLCreateSystemDefaultDevice()
     private static var cachedXePlusVersion: String?
     private var cachedStaticLoaded = false
-    private var applyingProfile = false
     private var detailsExpanded = false
     private var slpcActive = false
 
@@ -865,7 +776,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         installEventMonitors()
         applySettingsToUI()
-        applySavedProfileOnLaunchIfEnabled()
         refresh()
         restartTimer()
         // Build the settings window off the critical path so the first
@@ -937,20 +847,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         cancelAutoDismiss()
         removeMoveMonitor()
-    }
-
-    private func applySavedProfileOnLaunchIfEnabled() {
-        let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: PrefKeys.applyOnLaunch) else { return }
-        let saved = Int32(defaults.integer(forKey: PrefKeys.preferredProfileId))
-        guard presetForKernelId(saved) != nil else { return }
-        if readSysctlInt32("debug.xepm.profile") != saved {
-            _ = writeSysctlInt32("debug.xepm.profile", saved)
-        }
-        if let preset = presetForKernelId(saved) {
-            _ = writeSysctlInt32("debug.g15g70slpc_max_mhz", preset.slpcMaxMhz)
-            _ = writeSysctlInt32("debug.g15g70slpc_min_mhz", preset.slpcMinMhz)
-        }
     }
 
     private func makeMetricCard(icon: String, tint: NSColor, title: String, withSparkline: Bool)
@@ -1120,70 +1016,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return card
     }
 
-    private func makeProfileCard() -> GlassCardView {
+    private func makeScalingCard() -> GlassCardView {
         let card = GlassCardView(cornerRadius: 11)
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 5
+        stack.spacing = 4
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        // Segmented pill row
-        let segRow = NSStackView()
-        segRow.orientation = .horizontal
-        segRow.distribution = .fillEqually
-        segRow.spacing = 4
-        presetButtons.removeAll()
-        for preset in kPowerPresets {
-            let btn = PresetPillButton(
-                title: preset.shortTitle,
-                tag: preset.stopIndex,
-                tint: preset.tint,
-                target: self,
-                action: #selector(presetButtonClicked(_:))
-            )
-            presetButtons.append(btn)
-            segRow.addArrangedSubview(btn)
+        let topRow = NSStackView()
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+        topRow.spacing = 4
+        let iconView = NSImageView()
+        if let img = NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: nil) {
+            iconView.image = img
+            iconView.contentTintColor = .systemCyan
+            iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
         }
+        let titleLbl = NSTextField(labelWithString: "GPU SCALING")
+        titleLbl.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        titleLbl.textColor = .secondaryLabelColor
+        let badge = PillBadgeView(text: "ON-DEMAND", tint: .systemCyan)
+        topRow.addArrangedSubview(iconView)
+        topRow.addArrangedSubview(titleLbl)
+        topRow.addArrangedSubview(NSView())
+        topRow.addArrangedSubview(badge)
 
-        // Compact info + launch toggle row
-        let infoRow = NSStackView()
-        infoRow.orientation = .horizontal
-        infoRow.alignment = .centerY
-        infoRow.spacing = 4
+        scalingRangeLabel = NSTextField(labelWithString: "100–1250 MHz")
+        scalingRangeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .bold)
+        scalingRangeLabel.lineBreakMode = .byTruncatingTail
 
-        profileSpecLabel = NSTextField(labelWithString: "28W · Stock HostRPS")
-        profileSpecLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
-        profileSpecLabel.textColor = .secondaryLabelColor
-        profileSpecLabel.lineBreakMode = .byTruncatingTail
+        scalingSubLabel = NSTextField(labelWithString: "On-demand · SLPC · RC6 gated")
+        scalingSubLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+        scalingSubLabel.textColor = .secondaryLabelColor
+        scalingSubLabel.lineBreakMode = .byTruncatingTail
 
-        profileStatusLabel = NSTextField(labelWithString: "")
-        profileStatusLabel.font = NSFont.systemFont(ofSize: 9.5, weight: .medium)
-        profileStatusLabel.textColor = .systemOrange
-        profileStatusLabel.alignment = .right
-
-        launchToggle = NSButton(checkboxWithTitle: "Auto", target: self, action: #selector(launchToggleChanged(_:)))
-        launchToggle.controlSize = .mini
-        launchToggle.font = NSFont.systemFont(ofSize: 9.5)
-        launchToggle.toolTip = "Apply saved power profile on launch"
-        launchToggle.state = UserDefaults.standard.bool(forKey: PrefKeys.applyOnLaunch) ? .on : .off
-
-        infoRow.addArrangedSubview(profileSpecLabel)
-        infoRow.addArrangedSubview(NSView())
-        infoRow.addArrangedSubview(profileStatusLabel)
-        infoRow.addArrangedSubview(launchToggle)
-
-        stack.addArrangedSubview(segRow)
-        stack.addArrangedSubview(infoRow)
-
+        stack.addArrangedSubview(topRow)
+        stack.addArrangedSubview(scalingRangeLabel)
+        stack.addArrangedSubview(scalingSubLabel)
         card.bodyView.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: card.bodyView.leadingAnchor, constant: 8),
             stack.trailingAnchor.constraint(equalTo: card.bodyView.trailingAnchor, constant: -8),
-            stack.topAnchor.constraint(equalTo: card.bodyView.topAnchor, constant: 7),
+            stack.topAnchor.constraint(equalTo: card.bodyView.topAnchor, constant: 6),
             stack.bottomAnchor.constraint(equalTo: card.bodyView.bottomAnchor, constant: -6),
-            segRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            infoRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            topRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
         return card
     }
@@ -1360,7 +1238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         gridMid.distribution = .fillEqually
         gridMidStack = gridMid
 
-        profileCard = makeProfileCard()
+        scalingCard = makeScalingCard()
         let detailsCard = makeDetailsCard()
 
         // Compact footer
@@ -1369,7 +1247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         footer.alignment = .centerY
         footer.spacing = 6
 
-        footerStatusLabel = NSTextField(labelWithString: "2s")
+        footerStatusLabel = NSTextField(labelWithString: "on-demand")
         footerStatusLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
         footerStatusLabel.textColor = .tertiaryLabelColor
 
@@ -1401,7 +1279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         root.addArrangedSubview(gridTop)
         root.addArrangedSubview(gpuTopCard)
         root.addArrangedSubview(gridMid)
-        root.addArrangedSubview(profileCard)
+        root.addArrangedSubview(scalingCard)
         root.addArrangedSubview(detailsCard)
         root.addArrangedSubview(footer)
 
@@ -1411,7 +1289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             gridTop.widthAnchor.constraint(equalToConstant: contentW),
             gpuTopCard.widthAnchor.constraint(equalToConstant: contentW),
             gridMid.widthAnchor.constraint(equalToConstant: contentW),
-            profileCard.widthAnchor.constraint(equalToConstant: contentW),
+            scalingCard.widthAnchor.constraint(equalToConstant: contentW),
             detailsCard.widthAnchor.constraint(equalToConstant: contentW),
             footer.widthAnchor.constraint(equalToConstant: contentW),
         ])
@@ -1482,16 +1360,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             installMoveMonitorIfNeeded()
             if popover.isShown { scheduleAutoDismiss() }
         }
-        controller.onLaunchProfileChanged = { [weak self] applyOnLaunch, preferredKernelId in
-            guard let self else { return }
-            let defaults = UserDefaults.standard
-            defaults.set(applyOnLaunch, forKey: PrefKeys.applyOnLaunch)
-            if let preferredKernelId {
-                defaults.set(Int(preferredKernelId), forKey: PrefKeys.preferredProfileId)
-            }
-            launchToggle?.state = applyOnLaunch ? .on : .off
-            if slpcActive { updateGucDetailLine(force: true) }
-        }
         controller.onLoginItemChanged = { [weak self] enabled in
             SettingsWindowController.setLoginItem(enabled)
             self?.settingsController?.syncLoginItem(SettingsWindowController.loginItemEnabled())
@@ -1507,13 +1375,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // animation has started, instead of fighting it synchronously.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let defaults = UserDefaults.standard
-            let preferred = defaults.object(forKey: PrefKeys.preferredProfileId) != nil
-                ? Int32(defaults.integer(forKey: PrefKeys.preferredProfileId)) : nil
             controller.present(
                 settings: settings,
-                applyOnLaunch: defaults.bool(forKey: PrefKeys.applyOnLaunch),
-                preferredKernelId: preferred,
                 loginEnabled: SettingsWindowController.loginItemEnabled()
             )
         }
@@ -1522,9 +1385,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func applySettingsToUI() {
         applyCardVisibility()
         applyMetricMode()
-        if let launchToggle {
-            launchToggle.state = UserDefaults.standard.bool(forKey: PrefKeys.applyOnLaunch) ? .on : .off
-        }
     }
 
     private func applyCardVisibility() {
@@ -1560,7 +1420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
            Date().timeIntervalSince(cache.at) < 10 {
             return (cache.min, cache.max)
         }
-        let lo = readSysctlInt32("debug.g15g70slpc_min_mhz") ?? 350
+        let lo = readSysctlInt32("debug.g15g70slpc_min_mhz") ?? 100
         let hi = readSysctlInt32("debug.g15g70slpc_max_mhz") ?? 1250
         slpcRangeCache = (lo, hi, Date())
         return (lo, hi)
@@ -1582,64 +1442,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func quitApp() { NSApp.terminate(nil) }
-
-    @objc private func launchToggleChanged(_ sender: NSButton) {
-        let enabled = sender.state == .on
-        UserDefaults.standard.set(enabled, forKey: PrefKeys.applyOnLaunch)
-        if enabled, let prof = readSysctlInt32("debug.xepm.profile"), presetForKernelId(prof) != nil {
-            UserDefaults.standard.set(Int(prof), forKey: PrefKeys.preferredProfileId)
-        }
-        if slpcActive { updateGucDetailLine() }
-        syncProfileRow()
-    }
-
-    @objc private func presetButtonClicked(_ sender: NSButton) {
-        let idx = min(max(sender.tag, 0), kPowerPresets.count - 1)
-        selectPreset(kPowerPresets[idx])
-    }
-
-    private func selectPreset(_ preset: PowerPreset) {
-        guard !applyingProfile else { return }
-        applyingProfile = true
-        profileStatusLabel.stringValue = "…"
-
-        let err = writeSysctlInt32("debug.xepm.profile", preset.kernelId)
-        if err == 0 {
-            _ = writeSysctlInt32("debug.g15g70slpc_max_mhz", preset.slpcMaxMhz)
-            _ = writeSysctlInt32("debug.g15g70slpc_min_mhz", preset.slpcMinMhz)
-            UserDefaults.standard.set(Int(preset.kernelId), forKey: PrefKeys.preferredProfileId)
-            profileStatusLabel.stringValue = ""
-            applyingProfile = false
-            refresh(forceDetails: true)
-            return
-        }
-
-        if err == EPERM {
-            popover.behavior = .applicationDefined
-            let targetId = preset.kernelId
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let ok = applyProfileWithAdminFallback(targetId)
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.popover.behavior = .transient
-                    self.applyingProfile = false
-                    if ok {
-                        UserDefaults.standard.set(Int(targetId), forKey: PrefKeys.preferredProfileId)
-                        self.profileStatusLabel.stringValue = ""
-                    } else {
-                        self.profileStatusLabel.stringValue = "Denied"
-                    }
-                    self.refresh(forceDetails: true)
-                }
-            }
-            return
-        }
-
-        applyingProfile = false
-        profileStatusLabel.stringValue = "err \(err)"
-        if slpcActive { updateGucDetailLine() }
-        syncProfileRow()
-    }
 
     // MARK: - Refresh
 
@@ -1771,34 +1573,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func syncProfileRow() {
-        guard !applyingProfile else { return }
-        guard let prof = readSysctlInt32("debug.xepm.profile") else {
-            profileSpecLabel.stringValue = "xepm profile unavailable"
-            for btn in presetButtons { btn.isEnabled = false; btn.isActive = false }
-            return
-        }
-
-        if let preset = presetForKernelId(prof) {
-            profileSpecLabel.stringValue = preset.summary
-            profileCard.tintColor = preset.tint.withAlphaComponent(0.10)
-            for btn in presetButtons {
-                btn.isEnabled = true
-                btn.isActive = (btn.tag == preset.stopIndex)
-            }
-            if UserDefaults.standard.bool(forKey: PrefKeys.applyOnLaunch) {
-                footerStatusLabel.stringValue = "Auto: \(preset.shortTitle) · \(settings.refreshSeconds)s"
-            } else {
-                footerStatusLabel.stringValue = "\(settings.refreshSeconds)s refresh"
-            }
+    private func syncScalingCard() {
+        let range = cachedSlpcRange()
+        scalingRangeLabel.stringValue = "\(range.min)–\(range.max) MHz"
+        if slpcActive {
+            scalingSubLabel.stringValue = "On-demand · SLPC · RC6 gated"
+            scalingCard.tintColor = NSColor.systemCyan.withAlphaComponent(0.08)
         } else {
-            let pl1 = readSysctlInt32("debug.xepm.pl1_mw") ?? 0
-            let epp = readSysctlInt32("debug.xepm.epp") ?? -1
-            profileSpecLabel.stringValue = "Custom · PL1 \(pl1 / 1000)W · EPP \(epp)"
-            profileCard.tintColor = nil
-            for btn in presetButtons { btn.isEnabled = true; btn.isActive = false }
-            footerStatusLabel.stringValue = "Custom · \(settings.refreshSeconds)s"
+            scalingSubLabel.stringValue = "On-demand · HostRPS · RC6 gated"
+            scalingCard.tintColor = nil
         }
+        footerStatusLabel.stringValue = "On-demand · \(settings.refreshSeconds)s"
     }
 
     private func refresh(forceDetails: Bool = false) {
@@ -2036,7 +1821,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         gpuTopRangeSub.stringValue = slpcActive ? "MHz · SLPC" : "MHz · HostRPS"
 
         if slpcActive { updateGucDetailLine() }
-        syncProfileRow()
+        syncScalingCard()
     }
 }
 
